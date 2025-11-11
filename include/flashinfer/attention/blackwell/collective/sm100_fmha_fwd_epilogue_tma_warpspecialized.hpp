@@ -40,6 +40,7 @@ namespace cutlass::fmha::collective {
 
 template <class Element, class ElementAcc, class TileShape>
 struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
+  using ElementOut = Element;
   using Pipeline = cutlass::PipelineAsync<2>;
   // using ShapeT = cute::Shape<int32_t, int32_t, cute::Shape<int32_t, int32_t>>;
   // using StrideO = cute::Shape<int32_t, _1, cute::Shape<int32_t, int32_t>>;
@@ -49,7 +50,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
   using LayoutO = cute::Layout<ShapeT, StrideO>;
 
   using ShapeLSE = cute::Shape<int32_t, cute::Shape<int32_t, int32_t>>;
-  using StrideLSE = cute::Shape<_1, cute::Shape<int32_t, int32_t>>;
+  using StrideLSE = cute::Shape<int32_t, cute::Shape<_1, int32_t>>;
   using LayoutLSE = cute::Layout<ShapeLSE, StrideLSE>;
 
   //  using SmemLayoutO = decltypa(make_layout(append<3>(select<0,1>(TileShape_WG{}), _2{})));
@@ -72,6 +73,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
 
     ElementAcc* ptr_LSE;
     LayoutLSE layout_LSE;
+    int max_qo_len;
   };
 
   using TMA_O = decltype(make_tma_copy(
@@ -83,6 +85,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     LayoutO layout_O;
     ElementAcc* ptr_LSE;
     LayoutLSE layout_LSE;
+    int max_qo_len;
   };
 
   template <class ProblemShape>
@@ -95,13 +98,17 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     auto tma_store_o =
         make_tma_copy(SM90_TMA_STORE{}, make_tensor(ptr_O, layout_O), SmemLayoutO{}(_, _, _0{}));
 
-    return {tma_store_o, layout_O, args.ptr_LSE, args.layout_LSE};
+    return {tma_store_o, layout_O, args.ptr_LSE, args.layout_LSE, args.max_qo_len};
   }
 
   CUTLASS_DEVICE
   static void prefetch_tma_descriptors(Params const& params) {
     cute::prefetch_tma_descriptor(params.tma_store_o.get_tma_descriptor());
   }
+
+  const Params& params;
+
+  CUTLASS_DEVICE Sm100FmhaFwdEpilogueTmaWarpspecialized(const Params& params) : params(params) {}
 
   template <class BlkCoord, class ProblemShape, class ParamsProblemShape>
   CUTLASS_DEVICE auto store(BlkCoord const& blk_coord, ProblemShape const& problem_shape,
@@ -120,12 +127,7 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     int o0_index = 2 * get<0>(blk_coord);
     int o1_index = 2 * get<0>(blk_coord) + 1;
 
-    // Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE), params.layout_LSE);
-    // Tensor gLSE = get_lse_local_tile_tensor(mLSE, Shape<Int<CTA_Q>>{}, qo_head_idx, qo_indptr,
-    //                                         qo_len)(_, qo_tile_idx);
-
-    int max_length_q = get<0>(params_problem_shape).max_length;
-    int offs_0 = max_length_q - qo_len;
+    int offs_0 = params.max_qo_len - qo_len;
     int offs_2_1 = qo_segment_offset + qo_len;
     BlkCoord blk_coord_updated = blk_coord;
     get<2, 1>(blk_coord_updated) = 0;
@@ -137,9 +139,6 @@ struct Sm100FmhaFwdEpilogueTmaWarpspecialized {
     Tensor gO_qdl = local_tile(mO_qdl, TileShape{}, make_coord(_, _, _), Step<_1, _1, X>{});
     Tensor gO = gO_qdl(_, _, _, _0{}, get<2>(blk_coord_updated));
 
-    // auto gO = get_local_tile_tensor(mO, select<0, 1>(TileShape{}), qo_head_idx,
-    // qo_segment_offset,
-    //                                 qo_len);
     Tensor sO = make_tensor(make_smem_ptr(shared_storage.smem_o.data()), SmemLayoutO{});
     auto block_tma = params.tma_store_o.get_slice(0);
     Tensor tOsO = block_tma.partition_S(sO);

@@ -14,10 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import numpy as np
 import torch
-import triton
 
 import flashinfer
+from flashinfer.testing.utils import bench_gpu_time
 
 
 def bench_single_prefill(seq_len, num_heads, causal, head_dim):
@@ -27,12 +28,14 @@ def bench_single_prefill(seq_len, num_heads, causal, head_dim):
     v = torch.randn(seq_len, num_kv_heads, head_dim, dtype=torch.half, device="cuda")
 
     sm80_ms, sm90_ms = (
-        triton.testing.do_bench(
-            lambda: flashinfer.single_prefill_with_kv_cache_return_lse(
-                q, k, v, causal=causal, backend=backend
-            ),
-            warmup=100,
-            rep=1000,
+        np.median(
+            bench_gpu_time(
+                lambda: flashinfer.single_prefill_with_kv_cache_return_lse(
+                    q, k, v, causal=causal, backend=backend
+                ),
+                dry_run_time_ms=100,
+                repeat_time_ms=1000,
+            )
         )
         for backend in ["fa2", "fa3"]
     )
@@ -83,10 +86,12 @@ def bench_batch_ragged_prefill(batch_size, num_heads, seq_len, causal, head_dim)
         )
 
     sm80_ms, sm90_ms = (
-        triton.testing.do_bench(
-            lambda: wrapper.run(q, k, v),
-            warmup=100,
-            rep=1000,
+        np.median(
+            bench_gpu_time(
+                lambda: wrapper.run(q, k, v),
+                dry_run_time_ms=100,
+                repeat_time_ms=1000,
+            )
         )
         for wrapper in [sm80_wrapper, sm90_wrapper]
     )
@@ -107,11 +112,10 @@ def bench_batch_ragged_prefill(batch_size, num_heads, seq_len, causal, head_dim)
 
 
 def bench_batch_paged_prefill(
-    page_size, batch_size, num_heads, seq_len, causal, head_dim
+    page_size, batch_size, num_qo_heads, num_kv_heads, q_len, seq_len, causal, head_dim, use_cuda_graph=False
 ):
-    num_qo_heads = num_kv_heads = num_heads
     q = torch.randn(
-        batch_size * seq_len, num_qo_heads, head_dim, dtype=torch.half, device="cuda"
+        batch_size * q_len, num_qo_heads, head_dim, dtype=torch.half, device="cuda"
     )
     k = torch.randn(
         batch_size * seq_len // page_size,
@@ -130,21 +134,27 @@ def bench_batch_paged_prefill(
         device="cuda",
     )
 
+    qo_indptr = torch.arange(0, batch_size * q_len + 1, q_len).int().to("cuda:0")
+    kv_indptr = torch.arange(
+        0, batch_size * (seq_len // page_size) + 1, (seq_len // page_size)
+    ).int().to("cuda:0")
+    kv_indices = torch.arange(0, batch_size * (seq_len // page_size)).int().to("cuda:0")
+    last_page_len = torch.ones(batch_size, dtype=torch.int32, device="cuda:0") * page_size
+
     sm80_wrapper, sm90_wrapper = (
         flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            torch.empty(256 * 1024 * 1024, dtype=torch.uint8, device="cuda:0"),
+            torch.empty(512* 1024 * 1024, dtype=torch.uint8, device="cuda:0"),
             kv_layout="NHD",
             backend=backend,
+            use_cuda_graph=use_cuda_graph,
+            qo_indptr_buf=qo_indptr,
+            paged_kv_indptr_buf=kv_indptr,
+            paged_kv_indices_buf=kv_indices,
+            paged_kv_last_page_len_buf=last_page_len,
         )
         for backend in ["fa2", "fa3"]
     )
 
-    qo_indptr = torch.arange(0, batch_size * seq_len + 1, seq_len).int()
-    kv_indptr = torch.arange(
-        0, batch_size * (seq_len // page_size) + 1, (seq_len // page_size)
-    ).int()
-    kv_indices = torch.arange(0, batch_size * (seq_len // page_size)).int()
-    last_page_len = torch.ones(batch_size, dtype=torch.int32) * page_size
 
     for wrapper in [sm80_wrapper, sm90_wrapper]:
         wrapper.plan(
@@ -157,13 +167,16 @@ def bench_batch_paged_prefill(
             head_dim,
             page_size,  # page_size
             causal=causal,
+            q_len_fixed=True
         )
 
     sm80_ms, sm90_ms = (
-        triton.testing.do_bench(
-            lambda: wrapper.run(q, (k, v)),
-            warmup=100,
-            rep=1000,
+        np.median(
+            bench_gpu_time(
+                lambda: wrapper.run(q, (k, v)),
+                dry_run_time_ms=100,
+                repeat_time_ms=1000,
+            )
         )
         for wrapper in [sm80_wrapper, sm90_wrapper]
     )
@@ -179,23 +192,25 @@ def bench_batch_paged_prefill(
             )
 
     print(
-        f"bench_batch_paged_prefill (page_size={page_size} batch_size={batch_size}, num_heads={num_heads}, seq_len={seq_len}, causal={causal}, head_dim={head_dim}), fa2-template: {flops(sm80_ms):.3f} TFLOPs/s, fa3-template: {flops(sm90_ms):.3f} TFLOPs/s"
+        f"bench_batch_paged_prefill (page_size={page_size} batch_size={batch_size}, num_qo_heads={num_qo_heads}, num_kv_heads={num_kv_heads}, q_len={q_len}, seq_len={seq_len}, causal={causal}, head_dim={head_dim} use_cuda_graph={use_cuda_graph}), fa2-template: {sm80_ms} ms, fa3-template: {sm90_ms} ms"
     )
 
 
 if __name__ == "__main__":
-    bench_batch_paged_prefill(1, 128, 32, 1024, True, 128)
-    bench_batch_paged_prefill(1, 64, 32, 2048, True, 128)
-    bench_batch_paged_prefill(1, 32, 32, 4096, True, 128)
-    bench_batch_paged_prefill(1, 16, 32, 8192, True, 128)
-    bench_batch_paged_prefill(1, 1, 32, 32768, True, 128)
-    bench_batch_paged_prefill(16, 128, 32, 1024, True, 128)
-    bench_batch_paged_prefill(16, 64, 32, 2048, True, 128)
-    bench_batch_paged_prefill(16, 32, 32, 4096, True, 128)
-    bench_batch_paged_prefill(16, 16, 32, 8192, True, 128)
-    bench_batch_paged_prefill(16, 1, 32, 32768, True, 128)
-    bench_batch_ragged_prefill(128, 32, 1024, True, 128)
-    bench_batch_ragged_prefill(64, 32, 2048, True, 128)
-    bench_batch_ragged_prefill(32, 32, 4096, True, 128)
-    bench_batch_ragged_prefill(16, 32, 8192, True, 128)
-    bench_batch_ragged_prefill(1, 32, 32768, True, 128)
+    device_capability = torch.cuda.get_device_capability()
+    if device_capability[0] != 9:
+        print(f"Current device capability: {device_capability}.")
+        print("Current benchmark targets capability (9, 0). Returning...")
+        exit()
+
+    # page_size, bs, q_heads, kv_heads, q_len, kv_len, causal, head_dim, use_cuda_graph
+    bench_batch_paged_prefill(1, 1, 8, 1, 2, 4096, True, 128, False)
+    bench_batch_paged_prefill(1, 1, 8, 1, 2, 4096, True, 128, True)
+    bench_batch_paged_prefill(1, 8, 8, 1, 2, 4096, True, 128, False)
+    bench_batch_paged_prefill(1, 8, 8, 1, 2, 4096, True, 128, True)
+    bench_batch_paged_prefill(1, 8, 8, 1, 2, 4096, True, 128, True)
+    bench_batch_paged_prefill(1, 32, 8, 1, 2, 4096, True, 128, False)
+    bench_batch_paged_prefill(1, 32, 8, 1, 2, 4096, True, 128, True)
+    bench_batch_paged_prefill(1, 128, 8, 1, 2, 4096, True, 128, False)
+    bench_batch_paged_prefill(1, 128, 8, 1, 2, 4096, True, 128, True)
+
