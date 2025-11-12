@@ -1060,6 +1060,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 window_left,
                 fixed_split_size,
                 disable_split_kv,
+                True # q_len_fixed
             )
         else:
             if self._jit_module is not None:
