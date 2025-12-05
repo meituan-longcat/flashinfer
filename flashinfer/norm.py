@@ -284,3 +284,70 @@ def _layernorm_fake(
 ) -> torch.Tensor:
     b, k = input.shape
     return input.new_empty([b, k])
+
+
+def rmsnorm_fused_parallel(
+    input1: torch.Tensor,
+    weight1: torch.Tensor,
+    input2: torch.Tensor,
+    weight2: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple:
+    r"""Parallel fused root mean square normalization for two tensors.
+
+    Computes RMS normalization for two tensors in parallel:
+    ``output1[i] = (input1[i] / RMS(input1)) * weight1[i]``
+    ``output2[i] = (input2[i] / RMS(input2)) * weight2[i]``
+
+    This version processes both inputs in parallel within a single kernel,
+    providing better performance than sequential processing.
+
+    Parameters
+    ----------
+    input1: torch.Tensor
+        First input tensor, shape (batch_size, dim1).
+    weight1: torch.Tensor
+        First weight tensor, shape (dim1,).
+    input2: torch.Tensor
+        Second input tensor, shape (batch_size, dim2).
+    weight2: torch.Tensor
+        Second weight tensor, shape (dim2,).
+    eps: float
+        Epsilon for numerical stability.
+
+    Returns
+    output1: torch.Tensor
+        First normalized tensor, shape (batch_size, dim1).
+    output2: torch.Tensor
+        Second normalized tensor, shape (batch_size, dim2).
+    """
+    output1 = torch.empty_like(input1)
+    output2 = torch.empty_like(input2)
+    _rmsnorm_fused_parallel(input1, weight1, output1, input2, weight2, output2, eps)
+    return output1, output2
+
+
+@register_custom_op("flashinfer::rmsnorm_fused_parallel", mutates_args=("output1", "output2"))
+def _rmsnorm_fused_parallel(
+    input1: torch.Tensor,
+    weight1: torch.Tensor,
+    output1: torch.Tensor,
+    input2: torch.Tensor,
+    weight2: torch.Tensor,
+    output2: torch.Tensor,
+    eps: float,
+) -> None:
+    get_norm_module().rmsnorm_fused_parallel(input1, weight1, output1, input2, weight2, output2, eps)
+
+
+@register_fake_op("flashinfer::rmsnorm_fused_parallel")
+def _rmsnorm_fused_parallel_fake(
+    input1: torch.Tensor,
+    weight1: torch.Tensor,
+    output1: torch.Tensor,
+    input2: torch.Tensor,
+    weight2: torch.Tensor,
+    output2: torch.Tensor,
+    eps: float,
+) -> None:
+    pass

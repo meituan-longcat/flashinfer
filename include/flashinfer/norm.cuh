@@ -468,6 +468,234 @@ cudaError_t GemmaFusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batc
 
   return cudaSuccess;
 }
+// ============================================================================
+// RMSNormFusedParallelKernel - 不同线程处理不同input
+// ============================================================================
+
+template <uint32_t VEC_SIZE, typename T>
+__global__ void RMSNormFusedParallelKernel(
+    T* __restrict__ input1, T* __restrict__ input2,
+    T* __restrict__ weight1, T* __restrict__ weight2,
+    T* __restrict__ output1, T* __restrict__ output2,
+    const uint32_t d1, const uint32_t d2,
+    const uint32_t stride_input1, const uint32_t stride_input2,
+    const uint32_t stride_output1, const uint32_t stride_output2,
+    const uint32_t num_threads_1, const uint32_t num_threads_2,
+    float eps) {
+  const uint32_t bx = blockIdx.x;
+  const uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  constexpr uint32_t warp_size = 32;
+  const uint32_t num_warps = blockDim.y;
+  const uint32_t thread_id = tx + ty * warp_size;
+
+  extern __shared__ float smem[];
+  float* smem_warp_sum_sq_1 = smem;
+  float* smem_warp_sum_sq_2 = smem + num_warps;
+
+  // ========== Phase 1: Compute sum_sq for both inputs in parallel ==========
+  // 前 num_threads_1 个线程处理 input1，后 num_threads_2 个线程处理 input2
+  float sum_sq = 0.f;
+
+  if (thread_id < num_threads_1) {
+    // 处理 input1
+    const uint32_t rounds_1 = ceil_div(d1, VEC_SIZE * num_threads_1);
+    for (uint32_t i = 0; i < rounds_1; i++) {
+      vec_t<T, VEC_SIZE> input_vec;
+      input_vec.fill(0.f);
+      if ((i * num_threads_1 + thread_id) * VEC_SIZE < d1) {
+        input_vec.load(input1 + bx * stride_input1 + i * num_threads_1 * VEC_SIZE + thread_id * VEC_SIZE);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; j++) {
+        sum_sq += float(input_vec[j]) * float(input_vec[j]);
+      }
+    }
+  } else if (thread_id < num_threads_1 + num_threads_2) {
+    // 处理 input2
+    const uint32_t local_thread_id = thread_id - num_threads_1;
+    const uint32_t rounds_2 = ceil_div(d2, VEC_SIZE * num_threads_2);
+    for (uint32_t i = 0; i < rounds_2; i++) {
+      vec_t<T, VEC_SIZE> input_vec;
+      input_vec.fill(0.f);
+      if ((i * num_threads_2 + local_thread_id) * VEC_SIZE < d2) {
+        input_vec.load(input2 + bx * stride_input2 + i * num_threads_2 * VEC_SIZE + local_thread_id * VEC_SIZE);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; j++) {
+        sum_sq += float(input_vec[j]) * float(input_vec[j]);
+      }
+    }
+  }
+
+  // ========== Phase 2: Warp reduce ==========
+#pragma unroll
+  for (uint32_t offset = warp_size / 2; offset > 0; offset /= 2) {
+    sum_sq += math::shfl_xor_sync(sum_sq, offset);
+  }
+
+  // Store warp results to appropriate location
+  const uint32_t num_warps_1 = ceil_div(num_threads_1, warp_size);
+  const uint32_t num_warps_2 = ceil_div(num_threads_2, warp_size);
+
+  if (tx == 0) {
+    if (ty < num_warps_1) {
+      smem_warp_sum_sq_1[ty] = sum_sq;
+    } else if (ty < num_warps_1 + num_warps_2) {
+      smem_warp_sum_sq_2[ty - num_warps_1] = sum_sq;
+    }
+  }
+  __syncthreads();
+
+  // ========== Phase 3: Cross-warp reduce ==========
+  if (ty == 0) {
+    float sum_sq_1 = 0.f;
+    float sum_sq_2 = 0.f;
+
+    // Reduce for input1 (warps handling input1)
+    if (tx < num_warps_1) {
+      sum_sq_1 = smem_warp_sum_sq_1[tx];
+    }
+#pragma unroll
+    for (uint32_t offset = warp_size / 2; offset > 0; offset /= 2) {
+      sum_sq_1 += math::shfl_xor_sync(sum_sq_1, offset);
+    }
+
+    // Reduce for input2 (warps handling input2)
+    if (tx < num_warps_2) {
+      sum_sq_2 = smem_warp_sum_sq_2[tx];
+    }
+#pragma unroll
+    for (uint32_t offset = warp_size / 2; offset > 0; offset /= 2) {
+      sum_sq_2 += math::shfl_xor_sync(sum_sq_2, offset);
+    }
+
+    if (tx == 0) {
+      smem_warp_sum_sq_1[0] = math::rsqrt(sum_sq_1 / float(d1) + eps);
+      smem_warp_sum_sq_2[0] = math::rsqrt(sum_sq_2 / float(d2) + eps);
+    }
+  }
+  __syncthreads();
+
+  float rms_rcp_1 = smem_warp_sum_sq_1[0];
+  float rms_rcp_2 = smem_warp_sum_sq_2[0];
+
+  // ========== Phase 4: Apply RMSNorm and weights in parallel ==========
+  if (thread_id < num_threads_1) {
+    // 处理 output1
+    const uint32_t rounds_1 = ceil_div(d1, VEC_SIZE * num_threads_1);
+    for (uint32_t i = 0; i < rounds_1; i++) {
+      vec_t<T, VEC_SIZE> input_vec;
+      vec_t<T, VEC_SIZE> weight_vec;
+      vec_t<T, VEC_SIZE> output_vec;
+      input_vec.fill(0.f);
+      weight_vec.fill(0.f);
+      if ((i * num_threads_1 + thread_id) * VEC_SIZE < d1) {
+        input_vec.load(input1 + bx * stride_input1 + i * num_threads_1 * VEC_SIZE + thread_id * VEC_SIZE);
+        weight_vec.load(weight1 + i * num_threads_1 * VEC_SIZE + thread_id * VEC_SIZE);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; j++) {
+        output_vec[j] = float(input_vec[j]) * rms_rcp_1 * float(weight_vec[j]);
+      }
+      if ((i * num_threads_1 + thread_id) * VEC_SIZE < d1) {
+        output_vec.store(output1 + bx * stride_output1 + i * num_threads_1 * VEC_SIZE +
+                         thread_id * VEC_SIZE);
+      }
+    }
+  } else if (thread_id < num_threads_1 + num_threads_2) {
+    // 处理 output2
+    const uint32_t local_thread_id = thread_id - num_threads_1;
+    const uint32_t rounds_2 = ceil_div(d2, VEC_SIZE * num_threads_2);
+    for (uint32_t i = 0; i < rounds_2; i++) {
+      vec_t<T, VEC_SIZE> input_vec;
+      vec_t<T, VEC_SIZE> weight_vec;
+      vec_t<T, VEC_SIZE> output_vec;
+      input_vec.fill(0.f);
+      weight_vec.fill(0.f);
+      if ((i * num_threads_2 + local_thread_id) * VEC_SIZE < d2) {
+        input_vec.load(input2 + bx * stride_input2 + i * num_threads_2 * VEC_SIZE + local_thread_id * VEC_SIZE);
+        weight_vec.load(weight2 + i * num_threads_2 * VEC_SIZE + local_thread_id * VEC_SIZE);
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; j++) {
+        output_vec[j] = float(input_vec[j]) * rms_rcp_2 * float(weight_vec[j]);
+      }
+      if ((i * num_threads_2 + local_thread_id) * VEC_SIZE < d2) {
+        output_vec.store(output2 + bx * stride_output2 + i * num_threads_2 * VEC_SIZE +
+                         local_thread_id * VEC_SIZE);
+      }
+    }
+  }
+}
+
+template <typename T>
+cudaError_t RMSNormFusedParallel(
+    T* input1, T* weight1, T* output1, uint32_t d1,
+    T* input2, T* weight2, T* output2, uint32_t d2,
+    uint32_t batch_size, uint32_t stride_input1, uint32_t stride_input2,
+    uint32_t stride_output1, uint32_t stride_output2,
+    float eps = 1e-5, cudaStream_t stream = 0) {
+  const uint32_t vec_size1 = std::gcd(16 / sizeof(T), d1);
+  const uint32_t vec_size2 = std::gcd(16 / sizeof(T), d2);
+  const uint32_t vec_size = std::gcd(vec_size1, vec_size2);
+
+  // 根据维度大小分配线程数
+  // 计算每个input需要的最小线程数
+  const uint32_t min_threads_1 = ceil_div(d1, vec_size);
+  const uint32_t min_threads_2 = ceil_div(d2, vec_size);
+
+  // 按比例分配线程，但确保总数不超过1024
+  const uint32_t total_min_threads = min_threads_1 + min_threads_2;
+  uint32_t num_threads_1, num_threads_2;
+
+  if (total_min_threads <= 1024) {
+    num_threads_1 = min_threads_1;
+    num_threads_2 = min_threads_2;
+  } else {
+    // 如果>=1024, 按比例分配
+    const float ratio = float(min_threads_1) / float(total_min_threads);
+    num_threads_1 = std::max(32u, uint32_t(1024 * ratio));
+    num_threads_2 = std::max(32u, 1024 - num_threads_1);
+  }
+
+  // 确保线程数是warp size的倍数
+  num_threads_1 = (num_threads_1 + 31) / 32 * 32;
+  num_threads_2 = (num_threads_2 + 31) / 32 * 32;
+
+  while (num_threads_1 + num_threads_2 > 1024) {
+    if (num_threads_1 > num_threads_2) {
+      num_threads_1 -= 32;
+    } else {
+      num_threads_2 -= 32;
+    }
+  }
+
+  const uint32_t num_threads = num_threads_1 + num_threads_2;
+  const uint32_t num_warps = num_threads / 32;
+
+  dim3 nblks(batch_size);
+  dim3 nthrs(32, num_warps);
+  // Need space for warp_sum_sq_1[num_warps] and warp_sum_sq_2[num_warps]
+  const uint32_t smem_size = 2 * num_warps * sizeof(float);
+
+  cudaLaunchConfig_t config;
+  config.gridDim = nblks;
+  config.blockDim = nthrs;
+  config.dynamicSmemBytes = smem_size;
+  config.stream = stream;
+  config.numAttrs = 0;
+  config.attrs = nullptr;
+
+  DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
+    auto kernel = RMSNormFusedParallelKernel<VEC_SIZE, T>;
+    FLASHINFER_CUDA_CALL(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input1, input2, weight1, weight2,
+                                            output1, output2, d1, d2, stride_input1, stride_input2,
+                                            stride_output1, stride_output2, num_threads_1, num_threads_2, eps));
+  });
+  return cudaSuccess;
+}
 
 template <typename T>
 struct QuantTypeStaticVals;
