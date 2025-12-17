@@ -47,26 +47,27 @@ __global__ void MergeStateKernel(DTypeIn* __restrict__ v_a, float* __restrict__ 
                                  DTypeO* __restrict__ v_merged, float* __restrict__ s_merged,
                                  uint32_t num_heads, uint32_t head_dim) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  uint32_t bdim_y = blockDim.y;
   uint32_t pos = blockIdx.x;
-  uint32_t head_idx = ty;
-
-  float s_a_val = s_a[pos * num_heads + head_idx];
-  float s_b_val = s_b[pos * num_heads + head_idx];
-  float s_max = max(s_a_val, s_b_val);
-  s_a_val = math::ptx_exp2(s_a_val - s_max);
-  s_b_val = math::ptx_exp2(s_b_val - s_max);
-  float a_scale = s_a_val / (s_a_val + s_b_val);
-  float b_scale = s_b_val / (s_a_val + s_b_val);
-  vec_t<float, vec_size> v_a_vec, v_b_vec, v_merged_vec;
-  v_a_vec.cast_load(v_a + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-  v_b_vec.cast_load(v_b + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-#pragma unroll
-  for (uint32_t i = 0; i < vec_size; ++i) {
-    v_merged_vec[i] = a_scale * v_a_vec[i] + b_scale * v_b_vec[i];
-  }
-  v_merged_vec.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
-  if (s_merged != nullptr) {
-    s_merged[pos * num_heads + head_idx] = math::ptx_log2(s_a_val + s_b_val) + s_max;
+  for (uint32_t head_idx = ty; head_idx < num_heads; head_idx += bdim_y) {
+    float s_a_val = s_a[pos * num_heads + head_idx];
+    float s_b_val = s_b[pos * num_heads + head_idx];
+    float s_max = max(s_a_val, s_b_val);
+    s_a_val = math::ptx_exp2(s_a_val - s_max);
+    s_b_val = math::ptx_exp2(s_b_val - s_max);
+    float a_scale = s_a_val / (s_a_val + s_b_val);
+    float b_scale = s_b_val / (s_a_val + s_b_val);
+    vec_t<float, vec_size> v_a_vec, v_b_vec, v_merged_vec;
+    v_a_vec.cast_load(v_a + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+    v_b_vec.cast_load(v_b + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+  #pragma unroll
+    for (uint32_t i = 0; i < vec_size; ++i) {
+      v_merged_vec[i] = a_scale * v_a_vec[i] + b_scale * v_b_vec[i];
+    }
+    v_merged_vec.cast_store(v_merged + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+    if (s_merged != nullptr) {
+      s_merged[pos * num_heads + head_idx] = math::ptx_log2(s_a_val + s_b_val) + s_max;
+    }
   }
 }
 
@@ -576,7 +577,8 @@ cudaError_t MergeState(DTypeIn* v_a, float* s_a, DTypeIn* v_b, float* s_b, DType
   DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
     constexpr uint32_t vec_size = std::max(16U / sizeof(DTypeIn), HEAD_DIM / 32U);
     uint32_t bdx = HEAD_DIM / vec_size;
-    uint32_t bdy = num_heads;
+    constexpr uint32_t MAX_THREADS = 2048;
+    uint32_t bdy = std::min(num_heads, MAX_THREADS/num_heads);
     dim3 nblks(seq_len);
     dim3 nthrs(bdx, bdy);
     auto kernel = MergeStateKernel<vec_size, DTypeIn, DTypeO>;
