@@ -75,6 +75,9 @@ class AllReduceFusionPattern:
     kARResidualRMSNormOutFP8Quant = 4
     # All-reduce followed by residual add, RMS norm and FP4 quantization, with norm output
     kARResidualRMSNormOutFP4Quant = 5
+    # All-reduce followed by residual add, RMS norm and FP8 Blockwise quantization
+    # assume block size is 128
+    kARResidualRMSNormFP8BlockWiseQuant = 6
 
 
 class QuantizationSFLayout:
@@ -214,6 +217,7 @@ def get_trtllm_comm_module():
             "use_oneshot",
             "trigger_completion_at_end",
             "fp32_acc",
+            "residual_reduce_scattered",
             "pattern_code",
             "allreduce_out",
             "residual_in",
@@ -238,6 +242,7 @@ def get_trtllm_comm_module():
         use_oneshot: bool,
         trigger_completion_at_end: bool,
         fp32_acc: bool,
+        residual_reduce_scattered: bool,
         pattern_code: AllReduceFusionPattern,
         allreduce_out: Optional[torch.Tensor],
         residual_in: Optional[torch.Tensor],
@@ -261,6 +266,7 @@ def get_trtllm_comm_module():
             use_oneshot,
             trigger_completion_at_end,
             fp32_acc,
+            residual_reduce_scattered,
             pattern_code,
             allreduce_out,
             residual_in,
@@ -827,6 +833,7 @@ def trtllm_allreduce_fusion(
     scale_factor: Optional[Union[torch.Tensor, float]],
     layout_code: Optional[QuantizationSFLayout],
     metadata: Optional[dict] = None,
+    residual_reduce_scattered: bool = False
 ) -> None:
     """
     Parameters:
@@ -909,6 +916,7 @@ def trtllm_allreduce_fusion(
         )
 
     if not use_oneshot:
+        assert not residual_reduce_scattered, "Currently not supported!"
         assert token_num > world_size, "sequence length should be larger than tp_size"
 
     required_lamport_comm_size = (
@@ -951,6 +959,7 @@ def trtllm_allreduce_fusion(
         rms_eps=rms_eps,
         scale_factor=scale_factor,
         layout_code=layout_code,
+        residual_reduce_scattered=residual_reduce_scattered
     )
 
 

@@ -22,6 +22,8 @@ import os
 from . import cubin_loader
 from . import env as env
 from .activation import gen_act_and_mul_module as gen_act_and_mul_module
+from .activation import gen_act_and_mul_fused_block_quant_module as gen_act_and_mul_fused_block_quant_module
+from .activation import gen_act_and_mul_fused_block_quant_module_ep as gen_act_and_mul_fused_block_quant_module_ep
 from .activation import get_act_and_mul_cu_str as get_act_and_mul_cu_str
 from .attention import gen_cudnn_fmha_module as gen_cudnn_fmha_module
 from .attention import gen_batch_attention_module as gen_batch_attention_module

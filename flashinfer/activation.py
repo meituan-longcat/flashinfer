@@ -20,7 +20,7 @@ from typing import Optional
 
 import torch
 
-from .jit import gen_act_and_mul_module
+from .jit import gen_act_and_mul_module, gen_act_and_mul_fused_block_quant_module, gen_act_and_mul_fused_block_quant_module_ep
 from .utils import (
     device_support_pdl,
     register_custom_op,
@@ -54,6 +54,67 @@ def get_act_and_mul_module(act_func_name: str):
 
     # Register the module
     return SimpleNamespace(**{fname: _act_and_mul})
+
+
+@functools.cache
+def get_act_and_mul_fused_block_quant_module(act_func_name: str):
+    module = gen_act_and_mul_fused_block_quant_module(act_func_name).build_and_load()
+
+    # torch library for act_and_mul
+    fname = f"{act_func_name}_and_mul_fused_block_quant"
+    fn = getattr(module, fname)
+
+    @register_custom_op(f"flashinfer::{fname}", mutates_args=("out", "scale_out"))
+    def _act_and_mul_fused_block_quant(
+        out: torch.Tensor, scale_out: torch.Tensor, input: torch.Tensor, enable_pdl: Optional[bool] = None
+    ) -> None:
+        if enable_pdl is None:
+            enable_pdl = device_support_pdl(input.device)
+        fn(out, scale_out, input, enable_pdl)
+
+    @register_fake_op(f"flashinfer::{fname}")
+    def _fake_act_and_mul_fused_block_quant(
+        out: torch.Tensor,
+        scale_out: torch.Tensor,
+        input: torch.Tensor,
+        enable_pdl: Optional[bool] = None,
+    ) -> None:
+        pass
+
+    # Register the module
+    return SimpleNamespace(**{fname: _act_and_mul_fused_block_quant})
+
+@functools.cache
+def get_act_and_mul_fused_block_quant_module_ep(act_func_name: str):
+    module = gen_act_and_mul_fused_block_quant_module_ep(act_func_name).build_and_load()
+
+    # torch library for act_and_mul
+    fname = f"{act_func_name}_and_mul_fused_block_quant_ep"
+    fn = getattr(module, fname)
+
+    @register_custom_op(f"flashinfer::{fname}", mutates_args=("out", "scale_out"))
+    def _act_and_mul_fused_block_quant_ep(
+        out: torch.Tensor, scale_out: torch.Tensor, input: torch.Tensor, enable_pdl: bool,
+        num_tokens_per_expert: Optional[torch.Tensor], num_tokens_hint: int, num_experts: int
+    ) -> None:
+        if enable_pdl is None:
+            enable_pdl = device_support_pdl(input.device)
+        fn(out, scale_out, input, enable_pdl, num_tokens_per_expert, num_tokens_hint, num_experts)
+
+    @register_fake_op(f"flashinfer::{fname}")
+    def _fake_act_and_mul_fused_block_quant_ep(
+        out: torch.Tensor,
+        scale_out: torch.Tensor,
+        input: torch.Tensor,
+        enable_pdl: bool,
+        num_tokens_per_expert: torch.Tensor,
+        num_tokens_hint: int,
+        num_experts: int
+    ) -> None:
+        pass
+
+    # Register the module
+    return SimpleNamespace(**{fname: _act_and_mul_fused_block_quant_ep})
 
 
 def _check_shape(input: torch.Tensor, output: torch.Tensor) -> None:
@@ -108,6 +169,73 @@ def silu_and_mul(
         enable_pdl,
     )
     return out
+
+
+def silu_and_mul_fuse_block_quant(
+    input: torch.Tensor,
+    scale_out: torch.Tensor,
+    out: torch.Tensor = None,
+    enable_pdl: Optional[bool] = None,
+    num_tokens_per_expert: Optional[torch.Tensor] = None,
+    num_tokens_hint: Optional[int] = None,
+    num_experts: Optional[int]= 0
+) -> torch.Tensor:
+    r"""Fused SiLU and Mul and block quant fp8 operation. Only support block-size 128 for now!
+
+    ``silu(input[..., :hidden_size]) * input[..., hidden_size:]``
+
+    Parameters
+    ----------
+    input: torch.Tensor
+        Input tensor, shape (..., 2 * hidden_size).
+
+    scale_out: torch.Tensor
+        scale tensor, shape (... / 128, 1).
+
+    out: Optional[torch.Tensor]
+        The output tensor, if specified, the kernel will update this tensor inplace.
+
+    enable_pdl: bool
+        Whether to enable `programmatic dependent launch
+        <https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#programmatic-dependent-launch-and-synchronization>`_
+
+    Returns
+    -------
+    output: torch.Tensor
+        Output tensor, shape (..., hidden_size).
+    """
+    if enable_pdl is None:
+        enable_pdl = device_support_pdl(input.device)
+    if input.shape[-1] * input.dtype.itemsize % 16 != 0:
+        raise ValueError("The pointers must be multiple of 16 bytes.")
+    if out is not None:
+        _check_shape(input, out)
+    else:
+        out = torch.empty(
+            input.shape[:-1] + (input.shape[-1] // 2,),
+            device=input.device,
+            dtype=torch.float8_e4m3fn,
+        )
+    if num_tokens_per_expert is not None:
+        assert num_tokens_hint is not None
+        assert num_experts is not None
+        get_act_and_mul_fused_block_quant_module_ep("silu").silu_and_mul_fused_block_quant_ep(
+            out,
+            scale_out,
+            input,
+            enable_pdl,
+            num_tokens_per_expert,
+            num_tokens_hint,
+            num_experts
+        )
+    else:
+        get_act_and_mul_fused_block_quant_module("silu").silu_and_mul_fused_block_quant(
+            out,
+            scale_out,
+            input,
+            enable_pdl,
+        )
+    return out, scale_out
 
 
 def gelu_tanh_and_mul(

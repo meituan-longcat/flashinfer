@@ -1,4 +1,5 @@
 #include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -7,6 +8,7 @@
 #include <cuda_fp4.h>
 #endif
 
+#include <cstdint>
 #include <cuda/std/optional>
 #include <tuple>
 #include <type_traits>
@@ -695,14 +697,11 @@ enum class AllReduceFusionPattern : int {
   // The difference between these two and the standard version is that the NormOut version outputs
   // the result of the norm.
   kARResidualRMSNormOutFP8Quant = 4,
-  kARResidualRMSNormOutFP4Quant = 5
+  kARResidualRMSNormOutFP4Quant = 5,
+  kARResidualRMSNormFP8BlockWiseQuant = 6,
 };
 
-enum class QuantType : int {
-  kNone = 0,
-  kFP8 = 1,
-  kFP4 = 2,
-};
+enum class QuantType : int { kNone = 0, kFP8 = 1, kFP4 = 2, kFP8BlockWise = 3 };
 
 template <AllReduceFusionPattern Pattern>
 struct FusionPatternTraits;
@@ -731,6 +730,8 @@ DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormOutFP8Qua
                              true, true, true, QuantType::kFP8);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant, false, true,
                              true, true, true, QuantType::kFP4);
+DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant, false,
+                             true, true, true, false, QuantType::kFP8BlockWise);
 #undef DEFINE_FUSION_PATTERN_TRAITS
 
 template <AllReduceFusionPattern Pattern>
@@ -752,6 +753,7 @@ struct AllReduceFusionParams {
   int rank;
   int size;
   int hidden_dim;
+  int scale_stride;
   void** workspace;
   void* allreduce_in;
   void* allreduce_out;
@@ -768,6 +770,7 @@ struct AllReduceFusionParams {
   cudaStream_t stream;
   AllReduceFusionPattern pattern;
   bool trigger_completion_at_end = true;
+  bool residual_reduce_scattered = false;
 };
 
 template <int NRanks>
@@ -899,6 +902,7 @@ class Barrier {
 template <AllReduceFusionPattern Pattern, typename T>
 class FusedOp {
   static constexpr int VEC_SIZE = details::kBytesPerAccess / sizeof(T);
+  static constexpr float FP8_E4M3_MAX = 448.0f;
 
  public:
   __device__ __forceinline__ FusedOp(AllReduceFusionParams<T> const& params, int access_id,
@@ -907,8 +911,10 @@ class FusedOp {
     if constexpr (HasRMSNorm<Pattern>) {
       m_gamma_val.load(reinterpret_cast<T*>(params.rms_gamma) + m_access_id_in_token * VEC_SIZE);
     }
-    if constexpr (HasResidual<Pattern>) {
-      m_residual_val.load(reinterpret_cast<T*>(params.residual_in) + m_access_id * VEC_SIZE);
+    if (!params.residual_reduce_scattered) {
+      if constexpr (HasResidual<Pattern>) {
+        m_residual_val.load(reinterpret_cast<T*>(params.residual_in) + m_access_id * VEC_SIZE);
+      }
     }
     if constexpr (GetQuantType<Pattern> == QuantType::kFP8) {
       m_scale_factor = 1.f / *(params.scale_factor);
@@ -917,25 +923,54 @@ class FusedOp {
     }
   }
 
-  // template <typename T>
-  __device__ __forceinline__ void update(int access_id) {
+  /*
+  Use when residual is reduce scattered
+  */
+  __device__ __forceinline__ void update_residual_val(int residual_access_id) {
+    if constexpr (HasResidual<Pattern>) {
+      m_residual_val.load(reinterpret_cast<T*>(m_params.residual_in) +
+                          residual_access_id * VEC_SIZE);
+    }
+  }
+
+  __device__ __forceinline__ vec_t<T, VEC_SIZE> add_residual(vec_t<T, VEC_SIZE> val) {
+    if constexpr (HasResidual<Pattern>) {
+      val = vec_add<T, VEC_SIZE>(val, m_residual_val);
+      return val;
+    } else {
+      return val;
+    }
+  }
+
+  __device__ __forceinline__ void update(int access_id, bool skip_residual) {
     if (m_access_id != access_id) {
       m_access_id = access_id;
-      if constexpr (HasResidual<Pattern>) {
-        m_residual_val.load(reinterpret_cast<T*>(m_params.residual_in) + m_access_id * VEC_SIZE);
+      // Residual May be reduce scattered
+      if (!skip_residual) {
+        if constexpr (HasResidual<Pattern>) {
+          m_residual_val.load(reinterpret_cast<T*>(m_params.residual_in) + m_access_id * VEC_SIZE);
+        }
       }
     }
   }
 
   // template <typename T, uint32_t VEC_SIZE>
-  __device__ __forceinline__ void operator()(vec_t<T, VEC_SIZE> val, int token_id) {
+  __device__ __forceinline__ void operator()(vec_t<T, VEC_SIZE> val, int token_id,
+                                             bool skip_residual_add, bool skip_residual_store,
+                                             int residual_access_id) {
     if constexpr (HasAllReduceOut<Pattern>) {
       val.store(reinterpret_cast<T*>(m_params.allreduce_out) + m_access_id * VEC_SIZE);
     }
     if constexpr (HasResidual<Pattern>) {
-      val = vec_add<T, VEC_SIZE>(val, m_residual_val);
-      if constexpr (HasResidualOut<Pattern>) {
-        val.store(reinterpret_cast<T*>(m_params.residual_out) + m_access_id * VEC_SIZE);
+      if (!skip_residual_add) {
+        val = vec_add<T, VEC_SIZE>(val, m_residual_val);
+      }
+      if (!skip_residual_store) {
+        if constexpr (HasResidualOut<Pattern>) {
+          // printf("tidx=%d residual_access_id=%d m_access_id=%d \n", token_id, residual_access_id,
+          // m_access_id);
+          val.store(reinterpret_cast<T*>(m_params.residual_out) + residual_access_id * VEC_SIZE);
+        }
       }
     }
     if constexpr (HasRMSNorm<Pattern>) {
@@ -964,12 +999,56 @@ class FusedOp {
             static_cast<float>(reinterpret_cast<T*>(&val)[i]) * m_scale_factor);
       }
       reinterpret_cast<PackedQuantizedType*>(m_params.quant_out)[m_access_id] = ret;
+    } else if constexpr (GetQuantType<Pattern> == QuantType::kFP8BlockWise) {
+      vec_t<__nv_fp8_e4m3, VEC_SIZE> quant_out = block_quant_fp8(
+          val, reinterpret_cast<float*>(m_params.scale_out), m_params.scale_stride, token_id);
+      quant_out.store(reinterpret_cast<__nv_fp8_e4m3*>(m_params.quant_out) +
+                      m_access_id * VEC_SIZE);
     } else {
       static_assert(GetQuantType<Pattern> == QuantType::kNone, "Invalid quant type");
     }
   }
 
  protected:
+  __device__ __forceinline__ vec_t<__nv_fp8_e4m3, VEC_SIZE> block_quant_fp8(
+      vec_t<T, VEC_SIZE> normed_res, float* scale_out, int32_t scale_stride, int32_t token_id) {
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    cg::grid_group grid = cg::this_grid();
+
+    int32_t access_id_in_token = cluster.thread_rank();
+
+    float _absmax = 1e-10f;
+    vec_t<__nv_fp8_e4m3, VEC_SIZE> quanted_out;
+    auto tile_16 = cg::tiled_partition<16>(cg::this_thread_block());
+#pragma unroll
+    for (int i = 0; i < VEC_SIZE; i++) {
+      float val = static_cast<float>(normed_res[i]);
+      _absmax = std::max(_absmax, fabs(val));
+    }
+    _absmax = cg::reduce(tile_16, _absmax, [](float a, float b) { return a > b ? a : b; });
+
+    // copied from eps
+    float scale;
+    asm("div.full.f32 %0, %1, %2;" : "=f"(scale) : "f"(_absmax), "f"(FP8_E4M3_MAX));
+
+    // directly write scale to scale_out
+    if (tile_16.thread_rank() == 0) {
+      int32_t col_idx = int32_t(access_id_in_token / 16);
+      *(scale_out + col_idx * scale_stride + token_id) = scale;
+    }
+    tile_16.sync();
+
+    float reverse_scale = 1.0 / scale;
+#pragma unroll
+    for (int i = 0; i < VEC_SIZE; i++) {
+      float x = static_cast<float>(normed_res[i]) * reverse_scale;
+      float r = fmax(-FP8_E4M3_MAX, fmin(x, FP8_E4M3_MAX));
+      reinterpret_cast<__nv_fp8_e4m3*>(&quanted_out)[i] = static_cast<__nv_fp8_e4m3>(r);
+    }
+    return quanted_out;
+  }
+
   __device__ __forceinline__ vec_t<T, VEC_SIZE> rms_norm(vec_t<T, VEC_SIZE> const& residual,
                                                          vec_t<T, VEC_SIZE> const& gamma) {
     __shared__ float s_val;
@@ -1165,10 +1244,17 @@ class IndexHelper {
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc,
           bool TriggerCompletionAtEnd = true>
-__global__ void allreduce_fusion_kernel_oneshot_lamport(AllReduceFusionParams<T> params) {
+__global__ void allreduce_fusion_kernel_oneshot_lamport(
+    AllReduceFusionParams<T> params, std::array<int, NRanks> begin_tokens,
+    std::array<int, NRanks> token_num_per_ranks) {
   static constexpr int VEC_SIZE = details::kBytesPerAccess / sizeof(T);
   IndexHelper<T> index_helper(params);
   int token_id = index_helper.token_id;
+  int rank = params.rank;
+  int token_num_cur_rank = token_num_per_ranks[rank];
+  int begin_token_id = begin_tokens[rank];
+  int end_token_id = begin_token_id + token_num_cur_rank;
+  bool res_add_before_reduce = params.residual_reduce_scattered;
   int access_id_in_token = index_helper.access_id_in_token;
   int token_stride = index_helper.token_stride;
   int access_id = index_helper.access_id;
@@ -1186,11 +1272,18 @@ __global__ void allreduce_fusion_kernel_oneshot_lamport(AllReduceFusionParams<T>
 #endif
   LamportComm<NRanks> comm(params.workspace, params.rank);
   int clear_access = comm.clear_size / VEC_SIZE;
-
-  for (int idx = access_id; idx < tot_access; idx += access_stride) {
+  for (int idx = access_id, tidx = token_id; idx < tot_access;
+       idx += access_stride, tidx += token_stride) {
     vec_t<T, VEC_SIZE> val;
     val.load(reinterpret_cast<T*>(params.allreduce_in) + idx * VEC_SIZE);
     remove_neg_zero<T, VEC_SIZE>(val);
+    // add residual before all reduce
+    if (res_add_before_reduce && tidx >= begin_token_id && tidx < end_token_id) {
+      int residual_access_id =
+          (tidx - begin_token_id) * params.hidden_dim / VEC_SIZE + access_id_in_token;
+      fused_op.update_residual_val(residual_access_id);
+      val = fused_op.add_residual(val);
+    }
 #pragma unroll
     for (int r = 0; r < NRanks; ++r) {
       // Push data to other ranks
@@ -1205,7 +1298,7 @@ __global__ void allreduce_fusion_kernel_oneshot_lamport(AllReduceFusionParams<T>
 
   for (int idx = access_id, tidx = token_id; idx < tot_access;
        idx += access_stride, tidx += token_stride) {
-    fused_op.update(idx);
+    fused_op.update(idx, res_add_before_reduce);
     vec_t<T, VEC_SIZE> vals[NRanks];
     bool done = false;
 
@@ -1220,7 +1313,14 @@ __global__ void allreduce_fusion_kernel_oneshot_lamport(AllReduceFusionParams<T>
       }
     }
     vec_t<T, VEC_SIZE> sum_val = allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
-    fused_op(sum_val, tidx);
+    if (res_add_before_reduce) {
+      bool skip_residual_store = (tidx < begin_token_id || tidx >= end_token_id);
+      int residual_access_id =
+          (tidx - begin_token_id) * params.hidden_dim / VEC_SIZE + access_id_in_token;
+      fused_op(sum_val, tidx, res_add_before_reduce, skip_residual_store, residual_access_id);
+    } else {
+      fused_op(sum_val, tidx, false, false, idx);
+    }
   }
 
   comm.update(params.size * NRanks);
@@ -1283,11 +1383,11 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
     int comm_tot_access = (begin_tokens[r] + token_num_per_ranks[r]) * params.hidden_dim / VEC_SIZE;
     for (int idx = comm_access_id, tidx = comm_token_id; idx < comm_tot_access;
          idx += access_stride, tidx += token_stride) {
-      fused_op.update(idx);
+      fused_op.update(idx, false);
       vec_t<T, VEC_SIZE> sum_val;
       sum_val.load(reinterpret_cast<T*>(comm.comm_bufs[params.rank]) +
                    (tot_access + idx) * VEC_SIZE);
-      fused_op(sum_val, tidx);
+      fused_op(sum_val, tidx, false, false, idx);
     }
   }
   comm.update(barrier.m_flag_value);
@@ -1309,12 +1409,13 @@ int get_sm_count() {
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc,
           bool TriggerCompletionAtEnd = true>
-cudaError_t launch_oneshot_lamport(AllReduceFusionParams<T> const& params,
-                                   cudaLaunchConfig_t& cfg) {
+cudaError_t launch_oneshot_lamport(AllReduceFusionParams<T> const& params, cudaLaunchConfig_t& cfg,
+                                   std::array<int, NRanks> begin_tokens,
+                                   std::array<int, NRanks> token_num_per_ranks) {
   FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(
       &cfg,
       allreduce_fusion_kernel_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, TriggerCompletionAtEnd>,
-      params));
+      params, begin_tokens, token_num_per_ranks));
   return cudaSuccess;
 }
 
@@ -1359,17 +1460,17 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
   bool oneshot = params.use_oneshot;
   int cluster_num = token_num;
   std::array<int, NRanks> begin_tokens, token_num_per_ranks;
+  int remaining_token = token_num % NRanks;
+  int token_num_per_rank = token_num / NRanks;
   if (!oneshot) {
-    int remaining_token = token_num % NRanks;
-    int token_num_per_rank = token_num / NRanks;
     cluster_num = token_num_per_rank;
     if (remaining_token) {
       cluster_num++;
     }
-    for (int r = 0; r < NRanks; ++r) {
-      begin_tokens[r] = r * token_num_per_rank + (remaining_token > r ? r : remaining_token);
-      token_num_per_ranks[r] = token_num_per_rank + (remaining_token > r ? 1 : 0);
-    }
+  }
+  for (int r = 0; r < NRanks; ++r) {
+    begin_tokens[r] = r * token_num_per_rank + (remaining_token > r ? r : remaining_token);
+    token_num_per_ranks[r] = token_num_per_rank + (remaining_token > r ? 1 : 0);
   }
   int threads_per_token = params.hidden_dim / VEC_SIZE;
   int cluster_size;
@@ -1430,11 +1531,11 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
   if (oneshot) {
     bool trigger_completion_at_end = params.trigger_completion_at_end;
     if (trigger_completion_at_end) {
-      FLASHINFER_CUDA_CALL(
-          (launch_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, true>(params, cfg)));
+      FLASHINFER_CUDA_CALL((launch_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, true>(
+          params, cfg, begin_tokens, token_num_per_ranks)));
     } else {
-      FLASHINFER_CUDA_CALL(
-          (launch_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, false>(params, cfg)));
+      FLASHINFER_CUDA_CALL((launch_oneshot_lamport<Pattern, T, NRanks, Fp32Acc, false>(
+          params, cfg, begin_tokens, token_num_per_ranks)));
     }
   } else {
     FLASHINFER_CUDA_CALL((launch_twoshot_sync<Pattern, T, NRanks, Fp32Acc>(
@@ -1457,38 +1558,41 @@ cudaError_t allreduce_fusion_op(AllReduceFusionParams<T> const& params, bool lau
     }                                                                                              \
   }
 
-#define DISPATCH_PATTERN(T, NRanks)                                                          \
-  switch (params.pattern) {                                                                  \
-    case AllReduceFusionPattern::kAllReduce:                                                 \
-      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kAllReduce, NRanks);                      \
-      break;                                                                                 \
-    case AllReduceFusionPattern::kARResidualRMSNorm:                                         \
-      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNorm, NRanks);              \
-      break;                                                                                 \
-    case AllReduceFusionPattern::kARResidualRMSNormFP8Quant:                                 \
-      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP8Quant, NRanks);      \
-      break;                                                                                 \
-    case AllReduceFusionPattern::kARResidualRMSNormFP4Quant:                                 \
-      if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                    \
-        DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP4Quant, NRanks);    \
-      } else {                                                                               \
-        FLASHINFER_CHECK(CUDA_VERSION >= 12080, "FP4Quant requires CUDA 12.8 or higher");    \
-        FLASHINFER_CHECK(false, "FP4Quant pattern cannot work with DType=float");            \
-      }                                                                                      \
-      break;                                                                                 \
-    case AllReduceFusionPattern::kARResidualRMSNormOutFP8Quant:                              \
-      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormOutFP8Quant, NRanks);   \
-      break;                                                                                 \
-    case AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant:                              \
-      if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                    \
-        DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant, NRanks); \
-      } else {                                                                               \
-        FLASHINFER_CHECK(CUDA_VERSION >= 12080, "OutFP4Quant requires CUDA 12.8 or higher"); \
-        FLASHINFER_CHECK(false, "OutFP4Quant pattern cannot work with DType=float");         \
-      }                                                                                      \
-      break;                                                                                 \
-    default:                                                                                 \
-      FLASHINFER_CHECK(false, "Unsupported allreduce fusion pattern");                       \
+#define DISPATCH_PATTERN(T, NRanks)                                                              \
+  switch (params.pattern) {                                                                      \
+    case AllReduceFusionPattern::kAllReduce:                                                     \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kAllReduce, NRanks);                          \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNorm:                                             \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNorm, NRanks);                  \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormFP8Quant:                                     \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP8Quant, NRanks);          \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant:                            \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant, NRanks); \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormFP4Quant:                                     \
+      if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                        \
+        DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP4Quant, NRanks);        \
+      } else {                                                                                   \
+        FLASHINFER_CHECK(CUDA_VERSION >= 12080, "FP4Quant requires CUDA 12.8 or higher");        \
+        FLASHINFER_CHECK(false, "FP4Quant pattern cannot work with DType=float");                \
+      }                                                                                          \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormOutFP8Quant:                                  \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormOutFP8Quant, NRanks);       \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant:                                  \
+      if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                        \
+        DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant, NRanks);     \
+      } else {                                                                                   \
+        FLASHINFER_CHECK(CUDA_VERSION >= 12080, "OutFP4Quant requires CUDA 12.8 or higher");     \
+        FLASHINFER_CHECK(false, "OutFP4Quant pattern cannot work with DType=float");             \
+      }                                                                                          \
+      break;                                                                                     \
+    default:                                                                                     \
+      FLASHINFER_CHECK(false, "Unsupported allreduce fusion pattern");                           \
   }
 
   switch (params.nranks) {

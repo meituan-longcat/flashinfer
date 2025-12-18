@@ -30,7 +30,7 @@ from typing import List, Tuple, Iterator, Optional
 import torch
 
 from packaging.version import Version
-from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.activation import act_func_def_str, gen_act_and_mul_module, gen_act_and_mul_fused_block_quant_module, gen_act_and_mul_fused_block_quant_module_ep
 from .jit.cascade import gen_cascade_module
 from .jit.fp4_quantization import (
     gen_fp4_quantization_sm90_module,
@@ -462,6 +462,8 @@ def gen_all_modules(
     if add_act:
         for act_name in act_func_def_str:
             jit_specs.append(gen_act_and_mul_module(act_name))
+            jit_specs.append(gen_act_and_mul_fused_block_quant_module(act_name))
+            jit_specs.append(gen_act_and_mul_fused_block_quant_module_ep(act_name))
 
     if add_moe:
         jit_specs.append(gen_gemm_module())

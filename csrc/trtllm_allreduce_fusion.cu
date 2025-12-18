@@ -1,3 +1,5 @@
+#include <assert.h>
+
 #include <string>
 
 #include "flashinfer/comm/trtllm_allreduce_fusion.cuh"
@@ -31,7 +33,7 @@ using tvm::ffi::Optional;
 void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_t world_rank,
                              int64_t token_num, int64_t hidden_size, TensorView workspace_ptrs,
                              bool launch_with_pdl, bool use_oneshot, bool trigger_completion_at_end,
-                             bool fp32_acc, int64_t pattern_code,
+                             bool fp32_acc, bool residual_reduce_scattered, int64_t pattern_code,
                              Optional<TensorView> allreduce_out, Optional<TensorView> residual_in,
                              Optional<TensorView> residual_out, Optional<TensorView> norm_out,
                              Optional<TensorView> quant_out, Optional<TensorView> scale_out,
@@ -65,6 +67,12 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
         quant_out.has_value() ? reinterpret_cast<void*>(quant_out.value().data_ptr()) : nullptr;
     params.scale_out =
         scale_out.has_value() ? reinterpret_cast<void*>(scale_out.value().data_ptr()) : nullptr;
+    params.scale_stride =
+	      scale_out.has_value() ? int32_t(scale_out.value().stride(1)) : 0;
+    params.residual_reduce_scattered = residual_reduce_scattered;
+    if (residual_reduce_scattered) {
+      TVM_FFI_ICHECK(use_oneshot) << "residual_reduce_scattered only support use_oneshot";
+    }
     params.rms_gamma =
         rms_gamma.has_value() ? reinterpret_cast<void*>(rms_gamma.value().data_ptr()) : nullptr;
     params.rms_eps = rms_eps.has_value() ? static_cast<float>(rms_eps.value()) : 0.0f;
@@ -75,6 +83,14 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
     params.layout = layout_code.has_value() ? static_cast<QuantizationSFLayout>(layout_code.value())
                                             : QuantizationSFLayout::SWIZZLED_128x4;
     params.pattern = static_cast<AllReduceFusionPattern>(pattern_code);
+    if (params.pattern == AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant) {
+      // check not float32
+      TVM_FFI_ICHECK_NE(allreduce_in.dtype(), dl_float32) << "Only bf16 and half supported";
+      // check scale_factor not nullptr
+      TVM_FFI_ICHECK(scale_out.has_value()) << "scale_out must be provided";
+      // check col-major
+      TVM_FFI_ICHECK_GT(scale_out.value().stride(1), scale_out.value().stride(0)) << "scale_out must be column-major";
+    }
     params.trigger_completion_at_end = trigger_completion_at_end;
     params.stream = get_stream(allreduce_in.device());
 
