@@ -138,6 +138,7 @@ def _run_debug_worker(world_size, rank, dtype, hidden_dim, distributed_init_port
                                     fp32_acc=fp32_acc,
                                     pattern_code=pattern_code,
                                     reducescatter_out=reducescatter_out,
+                                    add_in=None,
                                     residual_in=residual_in,
                                     residual_out=residual_out,
                                     norm_out=norm_out,

@@ -1021,8 +1021,7 @@ __global__ void reducescatter_fusion_kernel_oneshot_lamport(ReduceScatterFusionP
   // int token_count_this_rank = params.num_token_current_rank;
   int start_token_idx = params.rank * tokens_per_rank + (params.rank < remaining_tokens ? params.rank : remaining_tokens);
   int access_per_token = params.hidden_dim / VEC_SIZE;
-  
-  ReduceScatterFusedOp<Pattern, T> fused_op(params, access_id, access_id_in_token, token_count_this_rank);
+
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
@@ -1065,6 +1064,7 @@ __global__ void reducescatter_fusion_kernel_oneshot_lamport(ReduceScatterFusionP
     // idx:输入数据的全局地址(从所有 rank 的view获取); out_idx:输出地址
     for (int idx = access_id + start_idx, out_idx = access_id; idx < end_idx;
         idx += access_stride, out_idx += access_stride) {
+      ReduceScatterFusedOp<Pattern, T> fused_op(params, out_idx, access_id_in_token, token_count_this_rank);
       fused_op.update(out_idx);
       vec_t<T, VEC_SIZE> vals[NRanks];
       bool done = false;
