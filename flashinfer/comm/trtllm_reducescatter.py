@@ -49,6 +49,8 @@ class ReduceScatterFusionPattern:
     # Reduce-scatter followed by add, residual add, RMS norm and FP8 Blockwise quantization
     # assume block size is 128
     kRSAddResidualRMSNormFP8BlockWiseQuant = 7
+    # Reduce-scatter followed by add (moe branch hidden_states for longcat-flash), residual add, RMS norm
+    kRSAddResidualRMSNorm = 8
 
 
 class QuantizationSFLayout:

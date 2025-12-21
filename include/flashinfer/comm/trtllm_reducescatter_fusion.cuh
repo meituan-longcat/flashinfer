@@ -44,6 +44,7 @@ enum class ReduceScatterFusionPattern : int {
   kRSResidualRMSNormOutFP4Quant = 5,
   kRSResidualRMSNormFP8BlockWiseQuant = 6,
   kRSAddResidualRMSNormFP8BlockWiseQuant = 7,
+  kRSAddResidualRMSNorm = 8,
 };
 
 enum class QuantType : int {
@@ -85,6 +86,8 @@ DEFINE_RS_PATTERN_TRAITS(ReduceScatterFusionPattern::kRSResidualRMSNormFP8BlockW
                          true, true, true, false, QuantType::kFP8BlockWise);
 DEFINE_RS_PATTERN_TRAITS(ReduceScatterFusionPattern::kRSAddResidualRMSNormFP8BlockWiseQuant, false, true,
                          true, true, true, true, QuantType::kFP8BlockWise);
+DEFINE_RS_PATTERN_TRAITS(ReduceScatterFusionPattern::kRSAddResidualRMSNorm, false, true,
+                         true, true, true, true, QuantType::kNone);
 #undef DEFINE_RS_PATTERN_TRAITS
 
 template <ReduceScatterFusionPattern Pattern>
@@ -1369,6 +1372,9 @@ cudaError_t reducescatter_fusion_op(ReduceScatterFusionParams<T> const& params,
       break;                                                                                  \
     case ReduceScatterFusionPattern::kRSAddResidualRMSNormFP8BlockWiseQuant:                    \
       DISPATCH_ACC_TYPE(T, ReduceScatterFusionPattern::kRSAddResidualRMSNormFP8BlockWiseQuant, NRanks); \
+      break;                                                                                 \
+    case ReduceScatterFusionPattern::kRSAddResidualRMSNorm:                                  \
+      DISPATCH_ACC_TYPE(T, ReduceScatterFusionPattern::kRSAddResidualRMSNorm, NRanks);       \
       break;                                                                                 \
     case ReduceScatterFusionPattern::kRSResidualRMSNormFP4Quant:                             \
       if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                    \
