@@ -51,9 +51,9 @@ __device__ void Softmax(float* scores_vec) {
   }
 }
 
-template <int VEC_SIZE, int BLOCK_SIZE>
+template <int VEC_SIZE, int BLOCK_SIZE, typename T>
 __global__ void softmax_topk_correction_bias_zero_experts_fuse_kernel(
-    float* input, float* correction_bias, int64_t* topk_indices, float* topk_weights, int topk,
+    float* input, float* correction_bias, T* topk_indices, float* topk_weights, int topk,
     int total_num_tokens, int num_experts, int num_experts_real, float scale, bool renorm) {
   int64_t token_idx = blockIdx.x;
   int64_t token_access_stride = gridDim.x;
@@ -122,7 +122,7 @@ __global__ void softmax_topk_correction_bias_zero_experts_fuse_kernel(
       // handle zero expert indices and write back
       for (int i = 0; i < VEC_SIZE; i++) {
         expert_indices[i] = (expert_indices[i] >= num_experts_real) ? -1 : expert_indices[i];
-        *(topk_indices + t_idx * topk + thread_idx * VEC_SIZE + i) = static_cast<int64_t>(expert_indices[i]);
+        *(topk_indices + t_idx * topk + thread_idx * VEC_SIZE + i) = static_cast<T>(expert_indices[i]);
       }
 #pragma unroll
       for (int i = 0; i < VEC_SIZE; i++) {

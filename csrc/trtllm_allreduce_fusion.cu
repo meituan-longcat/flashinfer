@@ -38,7 +38,8 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
                              Optional<TensorView> residual_out, Optional<TensorView> norm_out,
                              Optional<TensorView> quant_out, Optional<TensorView> scale_out,
                              Optional<TensorView> rms_gamma, Optional<double> rms_eps,
-                             Optional<TensorView> scale_factor, Optional<int64_t> layout_code) {
+                             Optional<TensorView> scale_factor, Optional<int64_t> layout_code,
+                             Optional<int64_t> max_sm_to_use) {
   cudaSetDevice(allreduce_in.device().device_id);
   // todo(Yingyi): add dispatch for float and bfloat16
 
@@ -67,8 +68,7 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
         quant_out.has_value() ? reinterpret_cast<void*>(quant_out.value().data_ptr()) : nullptr;
     params.scale_out =
         scale_out.has_value() ? reinterpret_cast<void*>(scale_out.value().data_ptr()) : nullptr;
-    params.scale_stride =
-	      scale_out.has_value() ? int32_t(scale_out.value().stride(1)) : 0;
+    params.scale_stride = scale_out.has_value() ? int32_t(scale_out.value().stride(1)) : 0;
     params.residual_reduce_scattered = residual_reduce_scattered;
     if (residual_reduce_scattered) {
       TVM_FFI_ICHECK(use_oneshot) << "residual_reduce_scattered only support use_oneshot";
@@ -89,12 +89,19 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
       // check scale_factor not nullptr
       TVM_FFI_ICHECK(scale_out.has_value()) << "scale_out must be provided";
       // check col-major
-      TVM_FFI_ICHECK_GT(scale_out.value().stride(1), scale_out.value().stride(0)) << "scale_out must be column-major";
+      TVM_FFI_ICHECK_GT(scale_out.value().stride(1), scale_out.value().stride(0))
+          << "scale_out must be column-major";
     }
     params.trigger_completion_at_end = trigger_completion_at_end;
     params.stream = get_stream(allreduce_in.device());
-
-    auto status = allreduce_fusion_op(params, launch_with_pdl, fp32_acc);
+    int max_sm_to_use_;
+    if (max_sm_to_use.has_value()) {
+      max_sm_to_use_ = static_cast<int>(max_sm_to_use.value());
+      TVM_FFI_ICHECK(max_sm_to_use_ <= get_sm_count());
+    } else {
+      max_sm_to_use_ = get_sm_count();
+    }
+    auto status = allreduce_fusion_op(params, launch_with_pdl, fp32_acc, max_sm_to_use_);
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "allreduce_fusion_op failed with error code" << cudaGetErrorString(status);
   });

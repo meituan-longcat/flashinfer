@@ -42,6 +42,18 @@ from .trtllm_reducescatter import (
 from .trtllm_reducescatter import (
     trtllm_reducescatter_fusion as trtllm_reducescatter_fusion,
 )
+from .trtllm_allgather import (
+    AllGatherFusionPattern as AllGatherFusionPattern,
+)
+from .trtllm_allgather import (
+    trtllm_create_ipc_workspace_for_allgather_fusion as trtllm_create_ipc_workspace_for_allgather_fusion,
+)
+from .trtllm_allgather import (
+    trtllm_destroy_ipc_workspace_for_allgather_fusion as trtllm_destroy_ipc_workspace_for_allgather_fusion,
+)
+from .trtllm_allgather import (
+    trtllm_allgather_fusion as trtllm_allgather_fusion,
+)
 from .vllm_ar import all_reduce as vllm_all_reduce
 from .vllm_ar import dispose as vllm_dispose
 from .vllm_ar import gen_vllm_comm_module as gen_vllm_comm_module

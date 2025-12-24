@@ -1451,7 +1451,7 @@ bool use_oneshot(int token_num) { return token_num <= details::kOneShotMaxToken;
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
 cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& params,
-                                             bool launch_with_pdl) {
+                                             bool launch_with_pdl, int max_sm_to_use) {
   static constexpr int VEC_SIZE = details::kBytesPerAccess / sizeof(T);
   FLASHINFER_CHECK(params.size % params.hidden_dim == 0, "params.size % params.hidden_dim != 0");
   FLASHINFER_CHECK(params.hidden_dim % VEC_SIZE == 0, "params.hidden_dim % VEC_SIZE != 0");
@@ -1488,6 +1488,7 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
     cluster_size /= 2;
   }
   int sm_count = get_sm_count();
+  sm_count = std::min(max_sm_to_use, sm_count);
   int registers_per_thread;
   if (oneshot) {
     if (params.trigger_completion_at_end) {
@@ -1546,16 +1547,19 @@ cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& par
 
 template <typename T>
 cudaError_t allreduce_fusion_op(AllReduceFusionParams<T> const& params, bool launch_with_pdl,
-                                bool fp32_acc) {
-#define DISPATCH_ACC_TYPE(T, Pattern, NRanks)                                                      \
-  if constexpr (std::is_same_v<T, float>) {                                                        \
-    return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, false>(params, launch_with_pdl);   \
-  } else {                                                                                         \
-    if (fp32_acc) {                                                                                \
-      return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, true>(params, launch_with_pdl);  \
-    } else {                                                                                       \
-      return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, false>(params, launch_with_pdl); \
-    }                                                                                              \
+                                bool fp32_acc, int max_sm_to_use) {
+#define DISPATCH_ACC_TYPE(T, Pattern, NRanks)                                                     \
+  if constexpr (std::is_same_v<T, float>) {                                                       \
+    return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, false>(params, launch_with_pdl,   \
+                                                                       max_sm_to_use);            \
+  } else {                                                                                        \
+    if (fp32_acc) {                                                                               \
+      return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, true>(params, launch_with_pdl,  \
+                                                                        max_sm_to_use);           \
+    } else {                                                                                      \
+      return allreduce_fusion_kernel_launcher<Pattern, T, NRanks, false>(params, launch_with_pdl, \
+                                                                         max_sm_to_use);          \
+    }                                                                                             \
   }
 
 #define DISPATCH_PATTERN(T, NRanks)                                                              \

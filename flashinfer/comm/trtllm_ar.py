@@ -254,6 +254,7 @@ def get_trtllm_comm_module():
         rms_eps: Optional[float],
         scale_factor: Optional[Union[torch.Tensor, float]],
         layout_code: Optional[QuantizationSFLayout],
+        max_sm_to_use: Optional[int]
     ) -> None:
         module.trtllm_allreduce_fusion(
             allreduce_in,
@@ -278,6 +279,7 @@ def get_trtllm_comm_module():
             rms_eps,
             scale_factor,
             layout_code,
+            max_sm_to_use
         )
 
     @register_custom_op(
@@ -833,7 +835,8 @@ def trtllm_allreduce_fusion(
     scale_factor: Optional[Union[torch.Tensor, float]],
     layout_code: Optional[QuantizationSFLayout],
     metadata: Optional[dict] = None,
-    residual_reduce_scattered: bool = False
+    residual_reduce_scattered: bool = False,
+    max_sm_to_use: Optional[int] = None
 ) -> None:
     """
     Parameters:
@@ -959,7 +962,8 @@ def trtllm_allreduce_fusion(
         rms_eps=rms_eps,
         scale_factor=scale_factor,
         layout_code=layout_code,
-        residual_reduce_scattered=residual_reduce_scattered
+        residual_reduce_scattered=residual_reduce_scattered,
+        max_sm_to_use=max_sm_to_use
     )
 
 

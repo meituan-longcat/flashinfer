@@ -698,31 +698,31 @@ template <typename T>
 __device__ static constexpr T neg_zero_v = neg_zero<T>::value;
 
 template <typename T>
-__device__ bool is_negative_zero(T) {
+__device__ __forceinline__ bool is_negative_zero(T) {
   return false;
 }
 
 // float specialization
 template <>
-__device__ bool is_negative_zero<float>(float x) {
+__device__ __forceinline__ bool is_negative_zero<float>(float x) {
   return (__float_as_int(x) == 0x80000000);
 }
 
 // double specialization
 template <>
-__device__ bool is_negative_zero<double>(double x) {
+__device__ __forceinline__ bool is_negative_zero<double>(double x) {
   return (__double_as_longlong(x) == 0x8000000000000000ULL);
 }
 
 // __half specialization
 template <>
-__device__ bool is_negative_zero<__half>(__half x) {
+__device__ __forceinline__ bool is_negative_zero<__half>(__half x) {
   return (__half_as_ushort(x) == 0x8000);
 }
 
 // __nv_bfloat16 specialization
 template <>
-__device__ bool is_negative_zero<__nv_bfloat16>(__nv_bfloat16 x) {
+__device__ __forceinline__ bool is_negative_zero<__nv_bfloat16>(__nv_bfloat16 x) {
   return (__bfloat16_as_ushort(x) == 0x8000);
 }
 
@@ -1175,7 +1175,7 @@ __global__ void reducescatter_fusion_kernel_twoshot_sync(
 #endif
 }
 
-int get_sm_count() {
+inline int get_sm_count() {
   static int sm_count = 0;
   if (sm_count == 0) {
     int device_id;
@@ -1228,7 +1228,7 @@ int get_registers_per_thread_twoshot_rs() {
   return attr.numRegs;
 }
 
-bool use_oneshot_rs(int token_num) { return token_num <= details::kOneShotMaxToken; }
+inline bool use_oneshot_rs(int token_num) { return token_num <= details::kOneShotMaxToken; }
 
 template <ReduceScatterFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
 cudaError_t reducescatter_fusion_kernel_launcher(ReduceScatterFusionParams<T> const& params,
