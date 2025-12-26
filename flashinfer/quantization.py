@@ -134,3 +134,25 @@ def segment_packbits(
     y = torch.empty(output_nnzs, dtype=torch.uint8, device=device)
     get_quantization_module().segment_packbits(x, indptr, indptr_new, bitorder, y)
     return y, indptr_new
+
+
+def quant_1x128(
+    mat_a,
+    fp8_mat_a,
+    scales_a,
+    problem_m_offsets,
+    num_problems,
+    max_shape_m,
+    max_shape_m_padded,
+    shape_k,
+) -> torch.Tensor:
+    get_quantization_module().quant_1x128(
+        mat_a,
+        fp8_mat_a,
+        scales_a,
+        problem_m_offsets,
+        num_problems,
+        max_shape_m,
+        max_shape_m_padded,
+        shape_k,
+    )

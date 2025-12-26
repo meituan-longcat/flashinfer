@@ -20,5 +20,10 @@ void packbits(TensorView x, const std::string& bitorder, TensorView y);
 void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_indptr,
                       const std::string& bitorder, TensorView y);
 
+void quant_1x128(TensorView mat_a, TensorView fp8_mat_a, TensorView scales_a,
+                        TensorView problem_m_offsets, int64_t num_problems, int64_t max_shape_m,
+                        int64_t max_shape_m_padded, int64_t shape_k);
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(packbits, packbits);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(segment_packbits, segment_packbits);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(quant_1x128, quant_1x128);

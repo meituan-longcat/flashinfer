@@ -53,3 +53,27 @@ void segment_packbits(TensorView x, TensorView input_indptr, TensorView output_i
       static_cast<int32_t*>(output_indptr.data_ptr()), batch_size,
       bitorder == "big" ? quantization::BitOrder::kBig : quantization::BitOrder::kLittle, stream);
 }
+
+void quant_1x128(TensorView mat_a, TensorView fp8_mat_a, TensorView scales_a,
+                 TensorView problem_m_offsets, int64_t num_problems, int64_t max_shape_m,
+                 int64_t max_shape_m_padded, int64_t shape_k) {
+  auto stream = get_stream(mat_a.device());
+  // CHECK DTYPES
+  int64_t offset_dtype_code = encode_dlpack_dtype(problem_m_offsets.dtype());
+  int64_t a_dtype_code = encode_dlpack_dtype(mat_a.dtype());
+  int64_t fp8_mat_a_code = encode_dlpack_dtype(fp8_mat_a.dtype());
+  int64_t scale_dtype_code = encode_dlpack_dtype(scales_a.dtype());
+  TVM_FFI_ICHECK(offset_dtype_code == int32_code);
+  TVM_FFI_ICHECK(a_dtype_code == bfloat16_code);
+  TVM_FFI_ICHECK(fp8_mat_a_code == float8_e4m3fn_code);
+  TVM_FFI_ICHECK(scale_dtype_code == float32_code);
+  CHECK_CONTIGUOUS(mat_a);
+  CHECK_CONTIGUOUS(fp8_mat_a);
+  CHECK_CONTIGUOUS(problem_m_offsets);
+  TVM_FFI_ICHECK(scales_a.stride(0) == 1 && scales_a.stride(1) == static_cast<int>(max_shape_m_padded)) << "scales_a should be Col-Major and 32 aligned per group";
+  cudaError_t status = quantization::quant_1x128(
+      static_cast<__nv_bfloat16*>(mat_a.data_ptr()),
+      static_cast<__nv_fp8_e4m3*>(fp8_mat_a.data_ptr()), static_cast<float*>(scales_a.data_ptr()),
+      static_cast<int32_t*>(problem_m_offsets.data_ptr()), static_cast<int>(num_problems),
+      max_shape_m, max_shape_m_padded, static_cast<int>(shape_k), stream);
+}
