@@ -54,7 +54,8 @@ static constexpr int kOneShotMaxToken = 128;
 
 enum class AllGatherFusionPattern : int {
   kAllGather = 0,
-  kAllGatherfusedRMSFP8BlockWiseQuant = 1,
+  kAllGatherfusedRMS = 1,
+  kAllGatherfusedRMSFP8BlockWiseQuant = 2,
 };
 
 enum class QuantType : int {
@@ -67,16 +68,17 @@ enum class QuantType : int {
 template <AllGatherFusionPattern Pattern>
 struct AllGatherPatternTraits;
 
-#define DEFINE_AG_PATTERN_TRAITS(pattern, hasAllGatherOut, hasRMSNorm, hasNormOut, quantType) \
+#define DEFINE_AG_PATTERN_TRAITS(pattern, hasAllGatherOut, hasFusedRMSNorm, hasNormOut, quantType) \
   template <>                                                                                 \
   struct AllGatherPatternTraits<pattern> {                                                    \
     static constexpr bool kHasAllGatherOut = hasAllGatherOut;                                 \
-    static constexpr bool kHasRMSNorm = hasRMSNorm;                                           \
+    static constexpr bool kHasFusedRMSNorm = hasFusedRMSNorm;                                 \
     static constexpr bool kHasNormOut = hasNormOut;                                           \
     static constexpr QuantType kQuantType = quantType;                                        \
   };
 
 DEFINE_AG_PATTERN_TRAITS(AllGatherFusionPattern::kAllGather, true, false, false, QuantType::kNone);
+DEFINE_AG_PATTERN_TRAITS(AllGatherFusionPattern::kAllGatherfusedRMS, true, true, true, QuantType::kNone);
 DEFINE_AG_PATTERN_TRAITS(AllGatherFusionPattern::kAllGatherfusedRMSFP8BlockWiseQuant, true, true, true, QuantType::kFP8BlockWise);
 
 #undef DEFINE_AG_PATTERN_TRAITS
@@ -84,7 +86,7 @@ DEFINE_AG_PATTERN_TRAITS(AllGatherFusionPattern::kAllGatherfusedRMSFP8BlockWiseQ
 template <AllGatherFusionPattern Pattern>
 constexpr bool HasAllGatherOut = AllGatherPatternTraits<Pattern>::kHasAllGatherOut;
 template <AllGatherFusionPattern Pattern>
-constexpr bool HasRMSNorm = AllGatherPatternTraits<Pattern>::kHasRMSNorm;
+constexpr bool HasFusedRMSNorm = AllGatherPatternTraits<Pattern>::kHasFusedRMSNorm;
 template <AllGatherFusionPattern Pattern>
 constexpr bool HasNormOut = AllGatherPatternTraits<Pattern>::kHasNormOut;
 template <AllGatherFusionPattern Pattern>
@@ -170,7 +172,7 @@ class AllGatherFusedOp {
       val.store(reinterpret_cast<T*>(m_params.allgather_out) + offset_idx * VEC_SIZE);
     }
 
-    if constexpr (Pattern == AllGatherFusionPattern::kAllGatherfusedRMSFP8BlockWiseQuant) {
+    if constexpr (HasFusedRMSNorm<Pattern>) {
       int token_id = offset_idx / (m_params.hidden_dim / VEC_SIZE);
       int access_id_in_token = offset_idx % (m_params.hidden_dim / VEC_SIZE);
 
@@ -199,12 +201,14 @@ class AllGatherFusedOp {
         int x_global_offset = token_id * (m_params.q_lora_rank / VEC_SIZE) + x_offset_in_token;
         norm_out_x.store(reinterpret_cast<T*>(m_params.x_norm_out) + x_global_offset * VEC_SIZE);
 
-        // Apply FP8 BlockWise quantization on x_norm_out
-        vec_t<__nv_fp8_e4m3, VEC_SIZE> quant_out = block_quant_fp8(
-            norm_out_x, reinterpret_cast<float*>(m_params.scale_out), m_params.scale_stride, token_id);
+        // Apply FP8 BlockWise quantization if needed
+        if constexpr (GetQuantType<Pattern> == QuantType::kFP8BlockWise) {
+          vec_t<__nv_fp8_e4m3, VEC_SIZE> quant_out = block_quant_fp8(
+              norm_out_x, reinterpret_cast<float*>(m_params.scale_out), m_params.scale_stride, token_id);
 
-        quant_out.store(reinterpret_cast<__nv_fp8_e4m3*>(m_params.quant_out) +
-                        x_global_offset * VEC_SIZE);
+          quant_out.store(reinterpret_cast<__nv_fp8_e4m3*>(m_params.quant_out) +
+                          x_global_offset * VEC_SIZE);
+        }
       }
       if (is_y_valid) {
         // y_norm_out [total_tokens, kv_lora_rank]
@@ -222,83 +226,81 @@ class AllGatherFusedOp {
                                                   vec_t<T, VEC_SIZE>& norm_out_x,
                                                   vec_t<T, VEC_SIZE>& norm_out_y,
                                                   bool is_x_valid, bool is_y_valid) {
-    if constexpr (HasRMSNorm<Pattern>) {
-      __shared__ float s_vals[2];
+    __shared__ float s_vals[2];
 
-      float acc_x = 0.f;
-      float acc_y = 0.f;
+    float acc_x = 0.f;
+    float acc_y = 0.f;
 
-      if (is_x_valid) {
+    if (is_x_valid) {
 #pragma unroll
-        for (int i = 0; i < VEC_SIZE; ++i) {
-          float v = static_cast<float>(reinterpret_cast<T const*>(&val_x)[i]);
-          acc_x += v * v;
-        }
+      for (int i = 0; i < VEC_SIZE; ++i) {
+        float v = static_cast<float>(reinterpret_cast<T const*>(&val_x)[i]);
+        acc_x += v * v;
       }
+    }
 
-      if (is_y_valid) {
+    if (is_y_valid) {
 #pragma unroll
-        for (int i = 0; i < VEC_SIZE; ++i) {
-          float v = static_cast<float>(reinterpret_cast<T const*>(&val_y)[i]);
-          acc_y += v * v;
-        }
+      for (int i = 0; i < VEC_SIZE; ++i) {
+        float v = static_cast<float>(reinterpret_cast<T const*>(&val_y)[i]);
+        acc_y += v * v;
       }
+    }
 
-      float acc_vals[2] = {acc_x, acc_y};
-      flashinfer::trtllm_reducescatter_fusion::utils::blockReduceSumV2<float, 2>(acc_vals);
-      acc_x = acc_vals[0];
-      acc_y = acc_vals[1];
+    float acc_vals[2] = {acc_x, acc_y};
+    flashinfer::trtllm_reducescatter_fusion::utils::blockReduceSumV2<float, 2>(acc_vals);
+    acc_x = acc_vals[0];
+    acc_y = acc_vals[1];
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-      namespace cg = cooperative_groups;
-      cg::cluster_group cluster = cg::this_cluster();
-      if (cluster.num_blocks() > 1) {
-        __shared__ float s_acc[2];
-        if (threadIdx.x == 0) {
-          s_acc[0] = acc_x;
-          s_acc[1] = acc_y;
-          acc_x = 0.f;
-          acc_y = 0.f;
-        }
-        cluster.sync();
-        if (threadIdx.x == 0) {
-          for (int i = 0; i < cluster.num_blocks(); ++i) {
-            acc_x += *cluster.map_shared_rank(&s_acc[0], i);
-            acc_y += *cluster.map_shared_rank(&s_acc[1], i);
-          }
-        }
-        cluster.sync();
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    if (cluster.num_blocks() > 1) {
+      __shared__ float s_acc[2];
+      if (threadIdx.x == 0) {
+        s_acc[0] = acc_x;
+        s_acc[1] = acc_y;
+        acc_x = 0.f;
+        acc_y = 0.f;
       }
+      cluster.sync();
+      if (threadIdx.x == 0) {
+        for (int i = 0; i < cluster.num_blocks(); ++i) {
+          acc_x += *cluster.map_shared_rank(&s_acc[0], i);
+          acc_y += *cluster.map_shared_rank(&s_acc[1], i);
+        }
+      }
+      cluster.sync();
+    }
 #endif
 
-      if (threadIdx.x == 0) {
-        s_vals[0] = rsqrtf(acc_x / m_params.q_lora_rank + m_params.x_rms_eps);
-        s_vals[1] = rsqrtf(acc_y / m_params.kv_lora_rank + m_params.y_rms_eps);
-      }
-      __syncthreads();
-
-      float s_val_x = s_vals[0];
-      float s_val_y = s_vals[1];
-
-      if (is_x_valid) {
-#pragma unroll
-        for (int i = 0; i < VEC_SIZE; ++i) {
-          reinterpret_cast<T*>(&norm_out_x)[i] =
-              static_cast<T>(static_cast<float>(reinterpret_cast<T const*>(&val_x)[i]) * s_val_x *
-                            static_cast<float>(reinterpret_cast<T const*>(&x_gamma_val)[i]));
-        }
-      }
-
-      if (is_y_valid) {
-#pragma unroll
-        for (int i = 0; i < VEC_SIZE; ++i) {
-          reinterpret_cast<T*>(&norm_out_y)[i] =
-              static_cast<T>(static_cast<float>(reinterpret_cast<T const*>(&val_y)[i]) * s_val_y *
-                            static_cast<float>(reinterpret_cast<T const*>(&y_gamma_val)[i]));
-        }
-      }
-      __syncthreads();
+    if (threadIdx.x == 0) {
+      s_vals[0] = rsqrtf(acc_x / m_params.q_lora_rank + m_params.x_rms_eps);
+      s_vals[1] = rsqrtf(acc_y / m_params.kv_lora_rank + m_params.y_rms_eps);
     }
+    __syncthreads();
+
+    float s_val_x = s_vals[0];
+    float s_val_y = s_vals[1];
+
+    if (is_x_valid) {
+#pragma unroll
+      for (int i = 0; i < VEC_SIZE; ++i) {
+        reinterpret_cast<T*>(&norm_out_x)[i] =
+            static_cast<T>(static_cast<float>(reinterpret_cast<T const*>(&val_x)[i]) * s_val_x *
+                          static_cast<float>(reinterpret_cast<T const*>(&x_gamma_val)[i]));
+      }
+    }
+
+    if (is_y_valid) {
+#pragma unroll
+      for (int i = 0; i < VEC_SIZE; ++i) {
+        reinterpret_cast<T*>(&norm_out_y)[i] =
+            static_cast<T>(static_cast<float>(reinterpret_cast<T const*>(&val_y)[i]) * s_val_y *
+                          static_cast<float>(reinterpret_cast<T const*>(&y_gamma_val)[i]));
+      }
+    }
+    __syncthreads();
   }
 
  protected:
@@ -630,6 +632,8 @@ cudaError_t allgather_fusion_op(AllGatherFusionParams<T> const& params,
     switch (params.pattern) {                                                                  \
       case AllGatherFusionPattern::kAllGather:                                                 \
         return allgather_fusion_kernel_launcher<AllGatherFusionPattern::kAllGather, T, NRanks>(params, launch_with_pdl); \
+      case AllGatherFusionPattern::kAllGatherfusedRMS:                                         \
+        return allgather_fusion_kernel_launcher<AllGatherFusionPattern::kAllGatherfusedRMS, T, NRanks>(params, launch_with_pdl); \
       case AllGatherFusionPattern::kAllGatherfusedRMSFP8BlockWiseQuant:                        \
         return allgather_fusion_kernel_launcher<AllGatherFusionPattern::kAllGatherfusedRMSFP8BlockWiseQuant, T, NRanks>(params, launch_with_pdl); \
       default:                                                                                 \

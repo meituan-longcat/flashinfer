@@ -32,8 +32,10 @@ from .cuda_ipc import create_shared_buffer, cudart, free_shared_buffer
 class AllGatherFusionPattern:
     # Basic all-gather pattern
     kAllGather = 0
+    # allgather + fused rms (without quantization)
+    kAllGatherfusedRMS = 1
     # allgather + fused rms + quant (地址变动)
-    kAllGatherfusedRMSFP8BlockWiseQuant = 1
+    kAllGatherfusedRMSFP8BlockWiseQuant = 2
 
 
 BarrierFlagCount = 256
