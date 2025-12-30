@@ -83,9 +83,12 @@ void trtllm_reducescatter_fusion(TensorView reducescatter_in, int64_t world_size
         or params.pattern == ReduceScatterFusionPattern::kRSAddResidualRMSNormFP8BlockWiseQuant) {
       // check not float32
       TVM_FFI_ICHECK_NE(reducescatter_in.dtype(), dl_float32) << "Only bf16 and half supported";
-      // check col-major
-      if (scale_out.has_value()) {
-        assert(scale_out.value().stride(1) > scale_out.value().stride(0) || scale_out.value().shape()[0] == 0);
+      // check col-major and alignment
+      if (scale_out.has_value() && scale_out.value().shape()[0] > 0) {
+        TVM_FFI_ICHECK(scale_out.value().stride(1) > scale_out.value().stride(0))
+            << "scale_out must be col-major";
+        TVM_FFI_ICHECK_EQ(scale_out.value().stride(1) % 4, 0)
+            << "scale_out stride(1) must be a multiple of 4 for TMA alignment";
       }
     }
     params.trigger_completion_at_end = trigger_completion_at_end;

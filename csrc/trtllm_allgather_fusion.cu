@@ -42,6 +42,17 @@ void trtllm_allgather_fusion(TensorView allgather_in, int64_t world_size,
                              int64_t q_lora_rank, int64_t kv_lora_rank, int64_t qk_rope_head_dim) {
   cudaSetDevice(allgather_in.device().device_id);
 
+  CHECK_CONTIGUOUS(allgather_out);
+  if (x_norm_out.has_value()) {
+    CHECK_CONTIGUOUS(x_norm_out.value());
+  }
+  if (y_norm_out.has_value()) {
+    CHECK_LAST_DIM_CONTIGUOUS(y_norm_out.value());
+  }
+  if (quant_out.has_value()) {
+    CHECK_CONTIGUOUS(quant_out.value());
+  }
+
   DISPATCH_FLOATING_TYPES_FOR_ALLGATHER(allgather_in.dtype(), c_type, [&] {
     AllGatherFusionParams<c_type> params;
     params.nranks = world_size;
@@ -57,6 +68,7 @@ void trtllm_allgather_fusion(TensorView allgather_in, int64_t world_size,
 
     params.x_norm_out = x_norm_out.has_value() ? reinterpret_cast<void*>(x_norm_out.value().data_ptr()) : nullptr;
     params.y_norm_out = y_norm_out.has_value() ? reinterpret_cast<void*>(y_norm_out.value().data_ptr()) : nullptr;
+    params.y_norm_stride = y_norm_out.has_value() ? static_cast<int32_t>(y_norm_out.value().stride(0)) : 0;
     params.quant_out = quant_out.has_value() ? reinterpret_cast<void*>(quant_out.value().data_ptr()) : nullptr;
     params.scale_out = scale_out.has_value() ? reinterpret_cast<void*>(scale_out.value().data_ptr()) : nullptr;
     params.x_rms_gamma = x_rms_gamma.has_value() ? reinterpret_cast<void*>(x_rms_gamma.value().data_ptr()) : nullptr;
@@ -78,9 +90,11 @@ void trtllm_allgather_fusion(TensorView allgather_in, int64_t world_size,
       // check not float32
       TVM_FFI_ICHECK_NE(allgather_in.dtype(), dl_float32) << "Only bf16 and half supported";
       // check col-major for scale_out
-      if (scale_out.has_value()) {
-        TVM_FFI_ICHECK_GT(scale_out.value().stride(1), scale_out.value().stride(0))
+      if (scale_out.has_value() && scale_out.value().shape()[0] > 0) {
+        TVM_FFI_ICHECK(scale_out.value().stride(1) > scale_out.value().stride(0))
             << "scale_out must be col-major (stride[1] > stride[0])";
+        TVM_FFI_ICHECK_EQ(scale_out.value().stride(1) % 4, 0)
+            << "scale_out stride(1) must be a multiple of 4 for TMA alignment";
       }
       TVM_FFI_ICHECK(use_oneshot) << "kAllGatherfusedRMSFP8BlockWiseQuant only supports oneshot mode now!";
     }

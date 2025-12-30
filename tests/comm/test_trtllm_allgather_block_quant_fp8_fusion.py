@@ -37,7 +37,8 @@ def _run_worker(world_size, rank, dtype, hidden_dim, q_lora_rank, kv_lora_rank, 
         )
 
         # Test parameters
-        token_nums = [4, 16, 128, 256]
+        # Include small token counts (< world_size) to cover edge cases where many ranks have 0 tokens.
+        token_nums = [2, 4, 16, 128, 256]
         launch_with_pdls = [True, False]
         use_oneshots = [True]
         trigger_completion_at_ends = [True, False]
@@ -71,7 +72,12 @@ def _run_worker(world_size, rank, dtype, hidden_dim, q_lora_rank, kv_lora_rank, 
                             # Output tensors
                             allgather_out = torch.zeros(total_tokens, hidden_dim, dtype=dtype, device=device)
                             x_norm_out = torch.zeros(total_tokens, q_lora_rank, dtype=dtype, device=device)
-                            y_norm_out = torch.zeros(total_tokens, kv_lora_rank, dtype=dtype, device=device)
+                            y_norm_out_base = torch.zeros(
+                                total_tokens, hidden_dim, dtype=dtype, device=device
+                            )
+                            y_norm_out = y_norm_out_base[
+                                :, q_lora_rank : q_lora_rank + kv_lora_rank
+                            ]
                             quant_out = torch.zeros(total_tokens, q_lora_rank, dtype=torch.float8_e4m3fn, device=device)
 
                             # Scale output setup for FP8 block-wise quantization
@@ -228,7 +234,7 @@ def _run_worker_rms_only(world_size, rank, dtype, hidden_dim, q_lora_rank, kv_lo
         )
 
         # Test parameters
-        token_nums = [4, 16, 128, 256]
+        token_nums = [2, 4, 16, 128, 256]
         launch_with_pdls = [True, False]
         use_oneshots = [True]
         trigger_completion_at_ends = [True, False]
@@ -262,7 +268,14 @@ def _run_worker_rms_only(world_size, rank, dtype, hidden_dim, q_lora_rank, kv_lo
                             # Output tensors (no quantization outputs)
                             allgather_out = torch.zeros(total_tokens, hidden_dim, dtype=dtype, device=device)
                             x_norm_out = torch.zeros(total_tokens, q_lora_rank, dtype=dtype, device=device)
-                            y_norm_out = torch.zeros(total_tokens, kv_lora_rank, dtype=dtype, device=device)
+                            # y_norm_out can be a non-contiguous view (e.g. a slice into a larger buffer).
+                            # Use a strided view here to validate the kernel writes correctly with stride.
+                            y_norm_out_base = torch.zeros(
+                                total_tokens, hidden_dim, dtype=dtype, device=device
+                            )
+                            y_norm_out = y_norm_out_base[
+                                :, q_lora_rank : q_lora_rank + kv_lora_rank
+                            ]
 
                             # Create RMS gamma weights
                             x_rms_gamma = torch.randn(q_lora_rank, dtype=dtype, device=device)

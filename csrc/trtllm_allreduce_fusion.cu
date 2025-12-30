@@ -88,9 +88,11 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
       TVM_FFI_ICHECK_NE(allreduce_in.dtype(), dl_float32) << "Only bf16 and half supported";
       // check scale_factor not nullptr
       TVM_FFI_ICHECK(scale_out.has_value()) << "scale_out must be provided";
-      // check col-major
+      // check col-major and alignment
       TVM_FFI_ICHECK_GT(scale_out.value().stride(1), scale_out.value().stride(0))
           << "scale_out must be column-major";
+      TVM_FFI_ICHECK_EQ(scale_out.value().stride(1) % 4, 0)
+          << "scale_out stride(1) must be a multiple of 4 for TMA alignment";
     }
     params.trigger_completion_at_end = trigger_completion_at_end;
     params.stream = get_stream(allreduce_in.device());

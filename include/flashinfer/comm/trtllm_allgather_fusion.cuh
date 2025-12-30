@@ -114,6 +114,7 @@ struct AllGatherFusionParams {
   int q_lora_rank;
   int kv_lora_rank;
   int qk_rope_head_dim;
+  int y_norm_stride;
   int scale_stride;
   int q_lora_access_end;      // (q_lora_rank + VEC_SIZE - 1) / VEC_SIZE
   int kv_lora_start_access;   // q_lora_rank / VEC_SIZE
@@ -213,8 +214,8 @@ class AllGatherFusedOp {
       if (is_y_valid) {
         // y_norm_out [total_tokens, kv_lora_rank]
         int y_offset_in_token = access_id_in_token - m_params.kv_lora_start_access;
-        int y_global_offset = token_id * (m_params.kv_lora_rank / VEC_SIZE) + y_offset_in_token;
-        norm_out_y.store(reinterpret_cast<T*>(m_params.y_norm_out) + y_global_offset * VEC_SIZE);
+        int y_global_elem_offset = token_id * m_params.y_norm_stride + y_offset_in_token * VEC_SIZE;
+        norm_out_y.store(reinterpret_cast<T*>(m_params.y_norm_out) + y_global_elem_offset);
       }
     }
   }
@@ -363,6 +364,13 @@ __global__ __launch_bounds__(264, 1) void allgather_fusion_kernel_oneshot_lampor
   vec_t<T, VEC_SIZE> clear_vec;
   clear_vec.fill(flashinfer::trtllm_reducescatter_fusion::utils::neg_zero_v<T>);
 
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+  if constexpr (!TriggerCompletionAtEnd) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
+
   flashinfer::trtllm_reducescatter_fusion::RLamportComm<NRanks> comm(params.workspace, params.rank);
   int clear_access = comm.clear_size / VEC_SIZE;
 
@@ -403,7 +411,8 @@ __global__ __launch_bounds__(264, 1) void allgather_fusion_kernel_oneshot_lampor
     fused_op(val, idx);
   }
 
-  comm.update(params.size * NRanks);
+  // all-gather中, 每个rank上的Lamport buffer只存储一份完整的gathered tensor（tot_access = params.size / VEC_SIZE;）
+  comm.update(params.size);
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   if constexpr (TriggerCompletionAtEnd) {
@@ -423,6 +432,13 @@ __global__ void allgather_fusion_kernel_twoshot_sync(
   int access_id = index_helper.access_id;
   int access_stride = index_helper.access_stride;
   int tot_access = index_helper.tot_access;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+  if constexpr (!TriggerCompletionAtEnd) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
 
   flashinfer::trtllm_reducescatter_fusion::RSyncComm<NRanks> comm(params.workspace);
 
