@@ -19,6 +19,7 @@ import os
 import platform
 from pathlib import Path
 from setuptools import build_meta as _orig
+import torch
 from wheel.bdist_wheel import bdist_wheel
 
 # Add parent directory to path to import flashinfer modules
@@ -87,12 +88,27 @@ def _compile_jit_cache(output_dir: Path, verbose: bool = True):
     # Set up build directory
     build_dir = project_root / "build" / "aot"
 
+    config = {
+        "fa2_head_dim": [(128, 128)],
+        "fa3_head_dim": [(192, 128), (128, 128)],
+        "f16_dtype": [torch.bfloat16],
+        "f8_dtype": [torch.float8_e4m3fn],
+        "use_sliding_window": [False, True],
+        "use_logits_soft_cap": [False, True],
+        "add_comm": True,
+        "add_gemma": False,
+        "add_oai_oss": False,
+        "add_moe": False,
+        "add_act": True,
+        "add_misc": True,
+        "add_xqa": False,
+    }
     # Use the centralized compilation function from aot.py
     aot.compile_and_package_modules(
         out_dir=output_dir,
         build_dir=build_dir,
         project_root=project_root,
-        config=None,  # Use default config
+        config=config,  # Use default config
         verbose=verbose,
         skip_prebuilt=False,
     )
@@ -136,7 +152,7 @@ class PlatformSpecificBdistWheel(bdist_wheel):
 
     def get_tag(self):
         # Use py_limited_api tags
-        python_tag = "cp39"
+        python_tag = "cp311"
         abi_tag = "abi3"  # Stable ABI tag
 
         # Get platform tag

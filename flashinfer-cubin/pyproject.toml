@@ -9,7 +9,7 @@ dynamic = ["version"]
 description = "Pre-compiled cubins for FlashInfer"
 readme = {text = "This package contains pre-compiled CUDA kernels (cubins) for FlashInfer. It provides all necessary cubin files downloaded from the FlashInfer artifactory.", content-type = "text/plain"}
 requires-python = ">=3.8"
-license = {text = "Apache-2.0"}
+# license = {text = "Apache-2.0"}
 authors = [
     {name = "FlashInfer team"},
 ]

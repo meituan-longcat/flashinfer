@@ -9,7 +9,7 @@ dynamic = ["version"]
 description = "Pre-compiled JIT Cache for FlashInfer"
 readme = {text = "This package contains pre-compiled JIT Cache for FlashInfer. It provides most of the necessary shared libraries (.so files) of FlashInfer.", content-type = "text/plain"}
 requires-python = ">=3.9"
-license = {text = "Apache-2.0"}
+# license = {text = "Apache-2.0"}
 authors = [
     {name = "FlashInfer team"},
 ]
