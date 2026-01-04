@@ -135,7 +135,12 @@ void min_p_sampling_from_probs(TensorView probs, TensorView output,
   unsigned int batch_size = output.size(0);
   unsigned int vocab_size = probs.size(1);
   bool has_min_p_arr = maybe_min_p_arr.has_value();
-
+  if (has_min_p_arr){
+    TVM_FFI_ICHECK_EQ(maybe_min_p_arr.value().dtype(), dl_float32);
+  }
+  if (maybe_indices.has_value()){
+    TVM_FFI_ICHECK_EQ(maybe_indices.value().dtype(), dl_int32);
+  }
   cudaSetDevice(probs.device().device_id);
   auto stream = get_stream(probs.device());
   cudaError_t status = sampling::MinPSamplingFromProb<float, int>(
