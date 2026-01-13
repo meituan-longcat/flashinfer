@@ -18,7 +18,7 @@ int get_sm_count() {
 void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView topk_indices,
                         TensorView topk_weights, int64_t num_experts_real, float scaling_factor,
                         bool renormalize) {
-  static constexpr int vec_size = 16 / sizeof(float);
+  TVM_FFI_ICHECK_EQ(topk_weights.dtype(), dl_float32);
   const int num_experts = input.size(1);
   const int total_num_tokens = input.size(0);
   const int topk = topk_weights.size(1);
@@ -51,16 +51,14 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
   }()
 
   NUM_EXPERTS_SWITCH(num_experts, [&] {
-    TVM_FFI_ICHECK(NUM_EXPERTS % sizeof(float) == 0);
+   static constexpr int vec_size = (NUM_EXPERTS / 32);
+    TVM_FFI_ICHECK(NUM_EXPERTS % vec_size == 0);
     TVM_FFI_ICHECK(NUM_EXPERTS > num_experts_real);
-    TVM_FFI_ICHECK(topk % vec_size == 0);
-    TVM_FFI_ICHECK(topk > vec_size);
-    static constexpr int block_size = NUM_EXPERTS / vec_size;
-    TVM_FFI_ICHECK(block_size % 32 == 0 && block_size > 32);
-
+    TVM_FFI_ICHECK(vec_size % 4 == 0);
+    // Single Warp
+    static constexpr int block_size = 32;
     cudaLaunchConfig_t config;
-    int num_sums = get_sm_count();
-    config.gridDim = min(max(total_num_tokens, 1), num_sums);
+    config.gridDim = min(max(total_num_tokens, 1), 2048);
     config.blockDim = block_size;
     config.dynamicSmemBytes = 0;
     config.stream = stream;
@@ -73,7 +71,7 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
 
     IDTYPE_SWITCH(indices_dtype_code, IndexT, [&] {
       auto kernel =
-          flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel<
+          flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel_single_warp<
               vec_size, block_size, IndexT>;
 
       cudaLaunchKernelEx(&config, kernel, static_cast<float*>(input.data_ptr()),
