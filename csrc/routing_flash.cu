@@ -29,6 +29,9 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
     if (NUM_EXPERTS_ == 384) {                                                                \
       constexpr static int NUM_EXPERTS = 384;                                                 \
       return __VA_ARGS__();                                                                   \
+    } else if (NUM_EXPERTS_ == 576) {                                                         \
+      constexpr static int NUM_EXPERTS = 576;                                                 \
+      return __VA_ARGS__();                                                                   \
     } else if (NUM_EXPERTS_ == 768) {                                                         \
       constexpr static int NUM_EXPERTS = 768;                                                 \
       return __VA_ARGS__();                                                                   \
@@ -51,15 +54,10 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
   }()
 
   NUM_EXPERTS_SWITCH(num_experts, [&] {
-   static constexpr int vec_size = (NUM_EXPERTS / 32);
-    TVM_FFI_ICHECK(NUM_EXPERTS % vec_size == 0);
     TVM_FFI_ICHECK(NUM_EXPERTS > num_experts_real);
-    TVM_FFI_ICHECK(vec_size % 4 == 0);
     // Single Warp
-    static constexpr int block_size = 32;
     cudaLaunchConfig_t config;
     config.gridDim = min(max(total_num_tokens, 1), 2048);
-    config.blockDim = block_size;
     config.dynamicSmemBytes = 0;
     config.stream = stream;
     cudaLaunchAttribute attrs[1];
@@ -70,15 +68,40 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
     int64_t indices_dtype_code = encode_dlpack_dtype(topk_indices.dtype());
 
     IDTYPE_SWITCH(indices_dtype_code, IndexT, [&] {
-      auto kernel =
-          flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel_single_warp<
-              vec_size, block_size, IndexT>;
+      if constexpr (NUM_EXPERTS == 576) {
+        static constexpr int vec_size = 4;
+        TVM_FFI_ICHECK(NUM_EXPERTS % vec_size == 0);
+        TVM_FFI_ICHECK(vec_size % 4 == 0);
+        TVM_FFI_ICHECK(topk % 4 == 0);
 
-      cudaLaunchKernelEx(&config, kernel, static_cast<float*>(input.data_ptr()),
-                         static_cast<float*>(correction_bias.data_ptr()), static_cast<IndexT*>(topk_indices.data_ptr()),
-                         static_cast<float*>(topk_weights.data_ptr()), topk, total_num_tokens,
-                         num_experts, static_cast<int>(num_experts_real),
-                         static_cast<float>(scaling_factor), renormalize);
+        static constexpr int block_size = NUM_EXPERTS / vec_size;
+        config.blockDim = block_size;
+        auto kernel =
+            flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel<
+                vec_size, block_size, IndexT>;
+
+        cudaLaunchKernelEx(&config, kernel, static_cast<float*>(input.data_ptr()),
+                          static_cast<float*>(correction_bias.data_ptr()), static_cast<IndexT*>(topk_indices.data_ptr()),
+                          static_cast<float*>(topk_weights.data_ptr()), topk, total_num_tokens,
+                          num_experts, static_cast<int>(num_experts_real),
+                          static_cast<float>(scaling_factor), renormalize);
+      } else {
+        static constexpr int vec_size = (NUM_EXPERTS / 32);
+        TVM_FFI_ICHECK(NUM_EXPERTS % vec_size == 0);
+        TVM_FFI_ICHECK(vec_size % 4 == 0);
+
+        static constexpr int block_size = 32;
+        config.blockDim = block_size;
+        auto kernel =
+            flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel_single_warp<
+                vec_size, block_size, IndexT>;
+
+        cudaLaunchKernelEx(&config, kernel, static_cast<float*>(input.data_ptr()),
+                          static_cast<float*>(correction_bias.data_ptr()), static_cast<IndexT*>(topk_indices.data_ptr()),
+                          static_cast<float*>(topk_weights.data_ptr()), topk, total_num_tokens,
+                          num_experts, static_cast<int>(num_experts_real),
+                          static_cast<float>(scaling_factor), renormalize);
+      }
     });
     cudaError_t err = cudaGetLastError();
     TVM_FFI_ICHECK(err == cudaSuccess) << "Failed to launch kernel: " << cudaGetErrorString(err);
