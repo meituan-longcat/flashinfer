@@ -43,8 +43,8 @@ def forward_zero_expert(expert_indices, expert_scales, num_experts_real):
 
 if __name__ == "__main__":
     topk = 12
-    num_experts = 384
-    num_real_experts = 256
+    num_experts = 896
+    num_real_experts = 768
     scale_factor = 6.0
     for num_tokens in [1, 2, 3, 7, 16, 20, 33, 48, 64, 77, 78, 81, 100, 1024, 1378, 2999, 130172]:
         gating_output, correction_bias, out_indices, out_weights = mock_tensors(num_tokens, num_experts, "cuda", topk)
@@ -57,4 +57,3 @@ if __name__ == "__main__":
         torch.testing.assert_close(ref_topk_weight, out_weights, rtol=1e-3, atol=8e-2)
         torch.testing.assert_close(ref_topk_indices, out_indices)
         print(f"Test of num_tokens: {num_tokens} num_experts: {num_experts} topk: {topk} passed!")
-

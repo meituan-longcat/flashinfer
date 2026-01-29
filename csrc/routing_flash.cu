@@ -35,6 +35,9 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
     } else if (NUM_EXPERTS_ == 768) {                                                         \
       constexpr static int NUM_EXPERTS = 768;                                                 \
       return __VA_ARGS__();                                                                   \
+    } else if (NUM_EXPERTS_ == 896) {                                                         \
+      constexpr static int NUM_EXPERTS = 896;                                                 \
+      return __VA_ARGS__();                                                                   \
     } else {                                                                                  \
       throw std::runtime_error("Not supported num experts: " + std::to_string(NUM_EXPERTS_)); \
     }                                                                                         \
