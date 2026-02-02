@@ -36,8 +36,8 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
                              bool fp32_acc, bool residual_reduce_scattered, int64_t pattern_code,
                              Optional<TensorView> allreduce_out, Optional<TensorView> residual_in,
                              Optional<TensorView> residual_out, Optional<TensorView> norm_out,
-                             Optional<TensorView> quant_out, Optional<TensorView> scale_out,
-                             Optional<TensorView> rms_gamma, Optional<double> rms_eps,
+                             Optional<TensorView> partial_normed_out, Optional<TensorView> quant_out,
+                             Optional<TensorView> scale_out, Optional<TensorView> rms_gamma, Optional<double> rms_eps,
                              Optional<TensorView> scale_factor, Optional<int64_t> layout_code,
                              Optional<int64_t> max_sm_to_use) {
   cudaSetDevice(allreduce_in.device().device_id);
@@ -64,6 +64,8 @@ void trtllm_allreduce_fusion(TensorView allreduce_in, int64_t world_size, int64_
                               : nullptr;
     params.norm_out =
         norm_out.has_value() ? reinterpret_cast<void*>(norm_out.value().data_ptr()) : nullptr;
+    params.partial_normed_out =
+        partial_normed_out.has_value()? reinterpret_cast<void*>(partial_normed_out.value().data_ptr()) : nullptr;
     params.quant_out =
         quant_out.has_value() ? reinterpret_cast<void*>(quant_out.value().data_ptr()) : nullptr;
     params.scale_out =

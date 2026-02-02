@@ -699,6 +699,8 @@ enum class AllReduceFusionPattern : int {
   kARResidualRMSNormOutFP8Quant = 4,
   kARResidualRMSNormOutFP4Quant = 5,
   kARResidualRMSNormFP8BlockWiseQuant = 6,
+  kARResidualRMSNormPartialOutFP8BlockWiseQuant= 7,
+  kARResidualRMSNormPartialOut = 8,
 };
 
 enum class QuantType : int { kNone = 0, kFP8 = 1, kFP4 = 2, kFP8BlockWise = 3 };
@@ -707,7 +709,7 @@ template <AllReduceFusionPattern Pattern>
 struct FusionPatternTraits;
 
 #define DEFINE_FUSION_PATTERN_TRAITS(pattern, hasAllReduceOut, hasResidual, hasResidualOut, \
-                                     hasRMSNorm, hasNormOut, quantType)                     \
+                                     hasRMSNorm, hasNormOut, hasPartialNormedOut, quantType)\
   template <>                                                                               \
   struct FusionPatternTraits<pattern> {                                                     \
     static constexpr bool kHasAllReduceOut = hasAllReduceOut;                               \
@@ -715,23 +717,28 @@ struct FusionPatternTraits;
     static constexpr bool kHasResidualOut = hasResidualOut;                                 \
     static constexpr bool kHasRMSNorm = hasRMSNorm;                                         \
     static constexpr bool kHasNormOut = hasNormOut;                                         \
+    static constexpr bool kHasPartialNormedOut= hasPartialNormedOut;                        \
     static constexpr QuantType kQuantType = quantType;                                      \
   };
 
-DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kAllReduce, true, false, false, false, false,
+DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kAllReduce, true, false, false, false, false, false,
                              QuantType::kNone);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNorm, false, true, true, true,
-                             true, QuantType::kNone);
+                             true, false, QuantType::kNone);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormFP8Quant, false, true, true,
-                             true, false, QuantType::kFP8);
+                             true, false, false, QuantType::kFP8);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormFP4Quant, false, true, true,
-                             true, false, QuantType::kFP4);
+                             true, false, false, QuantType::kFP4);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormOutFP8Quant, false, true,
-                             true, true, true, QuantType::kFP8);
+                             true, true, false, false, QuantType::kFP8);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormOutFP4Quant, false, true,
-                             true, true, true, QuantType::kFP4);
+                             true, true, true, false, QuantType::kFP4);
 DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant, false,
-                             true, true, true, false, QuantType::kFP8BlockWise);
+                             true, true, true, false, false, QuantType::kFP8BlockWise);
+DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormPartialOutFP8BlockWiseQuant, false,
+                             true, true, true, false, true, QuantType::kFP8BlockWise);
+DEFINE_FUSION_PATTERN_TRAITS(AllReduceFusionPattern::kARResidualRMSNormPartialOut, false,
+                             true, true, true, false, true, QuantType::kNone);
 #undef DEFINE_FUSION_PATTERN_TRAITS
 
 template <AllReduceFusionPattern Pattern>
@@ -744,6 +751,8 @@ template <AllReduceFusionPattern Pattern>
 constexpr bool HasResidualOut = FusionPatternTraits<Pattern>::kHasResidualOut;
 template <AllReduceFusionPattern Pattern>
 constexpr bool HasNormOut = FusionPatternTraits<Pattern>::kHasNormOut;
+template <AllReduceFusionPattern Pattern>
+constexpr bool HasPartialOutBeforeQuant = FusionPatternTraits<Pattern>::kHasPartialNormedOut;
 template <AllReduceFusionPattern Pattern>
 constexpr QuantType GetQuantType = FusionPatternTraits<Pattern>::kQuantType;
 
@@ -760,6 +769,7 @@ struct AllReduceFusionParams {
   void* residual_in;
   void* residual_out;
   void* norm_out;
+  void* partial_normed_out;
   void* quant_out;
   void* scale_out;
   void* rms_gamma;
@@ -926,10 +936,10 @@ class FusedOp {
   /*
   Use when residual is reduce scattered
   */
-  __device__ __forceinline__ void update_residual_val(int residual_access_id) {
+  __device__ __forceinline__ void update_residual_val(int partial_access_id) {
     if constexpr (HasResidual<Pattern>) {
       m_residual_val.load(reinterpret_cast<T*>(m_params.residual_in) +
-                          residual_access_id * VEC_SIZE);
+                          partial_access_id * VEC_SIZE);
     }
   }
 
@@ -956,8 +966,8 @@ class FusedOp {
 
   // template <typename T, uint32_t VEC_SIZE>
   __device__ __forceinline__ void operator()(vec_t<T, VEC_SIZE> val, int token_id,
-                                             bool skip_residual_add, bool skip_residual_store,
-                                             int residual_access_id) {
+                                             bool skip_residual_add, bool skip_residual_store, bool skip_partial_store,
+                                             int residual_access_id, int partial_out_access_id) {
     if constexpr (HasAllReduceOut<Pattern>) {
       val.store(reinterpret_cast<T*>(m_params.allreduce_out) + m_access_id * VEC_SIZE);
     }
@@ -967,8 +977,6 @@ class FusedOp {
       }
       if (!skip_residual_store) {
         if constexpr (HasResidualOut<Pattern>) {
-          // printf("tidx=%d residual_access_id=%d m_access_id=%d \n", token_id, residual_access_id,
-          // m_access_id);
           val.store(reinterpret_cast<T*>(m_params.residual_out) + residual_access_id * VEC_SIZE);
         }
       }
@@ -978,6 +986,12 @@ class FusedOp {
       if constexpr (HasNormOut<Pattern>) {
         val.store(reinterpret_cast<T*>(m_params.norm_out) + m_access_id * VEC_SIZE);
       }
+    }
+
+    if constexpr (HasPartialOutBeforeQuant<Pattern>){
+        if (!skip_partial_store){
+          val.store(reinterpret_cast<T*>(m_params.partial_normed_out) + partial_out_access_id * VEC_SIZE);
+        }
     }
 
 #if CUDA_VERSION >= 12080
@@ -1126,31 +1140,31 @@ template <typename T>
 __device__ static constexpr T neg_zero_v = neg_zero<T>::value;
 
 template <typename T>
-__device__ bool is_negative_zero(T) {
+__device__ __forceinline__ bool is_negative_zero(T) {
   return false;
 }
 
 // float specialization
 template <>
-__device__ bool is_negative_zero<float>(float x) {
+__device__ __forceinline__ bool is_negative_zero<float>(float x) {
   return (__float_as_int(x) == 0x80000000);
 }
 
 // double specialization
 template <>
-__device__ bool is_negative_zero<double>(double x) {
+__device__ __forceinline__ bool is_negative_zero<double>(double x) {
   return (__double_as_longlong(x) == 0x8000000000000000ULL);
 }
 
 // __half specialization
 template <>
-__device__ bool is_negative_zero<__half>(__half x) {
+__device__ __forceinline__ bool is_negative_zero<__half>(__half x) {
   return (__half_as_ushort(x) == 0x8000);
 }
 
 // __nv_bfloat16 specialization
 template <>
-__device__ bool is_negative_zero<__nv_bfloat16>(__nv_bfloat16 x) {
+__device__ __forceinline__ bool is_negative_zero<__nv_bfloat16>(__nv_bfloat16 x) {
   return (__bfloat16_as_ushort(x) == 0x8000);
 }
 
@@ -1313,13 +1327,15 @@ __global__ void allreduce_fusion_kernel_oneshot_lamport(
       }
     }
     vec_t<T, VEC_SIZE> sum_val = allreduce_sum<T, VEC_SIZE, NRanks, Fp32Acc>(vals);
+    bool skip_partial_store =  (tidx < begin_token_id || tidx >= end_token_id);
+    int partial_access_id =
+        (tidx - begin_token_id) * params.hidden_dim / VEC_SIZE + access_id_in_token;
+
     if (res_add_before_reduce) {
-      bool skip_residual_store = (tidx < begin_token_id || tidx >= end_token_id);
-      int residual_access_id =
-          (tidx - begin_token_id) * params.hidden_dim / VEC_SIZE + access_id_in_token;
-      fused_op(sum_val, tidx, res_add_before_reduce, skip_residual_store, residual_access_id);
+      fused_op(sum_val, tidx, true, skip_partial_store, skip_partial_store, partial_access_id, partial_access_id);
     } else {
-      fused_op(sum_val, tidx, false, false, idx);
+      // partial out reuse residual access id
+      fused_op(sum_val, tidx, false, false, skip_partial_store, idx, partial_access_id);
     }
   }
 
@@ -1387,7 +1403,7 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
       vec_t<T, VEC_SIZE> sum_val;
       sum_val.load(reinterpret_cast<T*>(comm.comm_bufs[params.rank]) +
                    (tot_access + idx) * VEC_SIZE);
-      fused_op(sum_val, tidx, false, false, idx);
+      fused_op(sum_val, tidx, false, false, true, idx, idx);
     }
   }
   comm.update(barrier.m_flag_value);
@@ -1396,7 +1412,7 @@ __global__ void allreduce_fusion_kernel_twoshot_sync(AllReduceFusionParams<T> pa
 #endif
 }
 
-int get_sm_count() {
+inline int get_sm_count() {
   static int sm_count = 0;
   if (sm_count == 0) {
     int device_id;
@@ -1447,7 +1463,7 @@ int get_registers_per_thread_twoshot() {
   return attr.numRegs;
 }
 
-bool use_oneshot(int token_num) { return token_num <= details::kOneShotMaxToken; }
+inline bool use_oneshot(int token_num) { return token_num <= details::kOneShotMaxToken; }
 
 template <AllReduceFusionPattern Pattern, typename T, int NRanks, bool Fp32Acc>
 cudaError_t allreduce_fusion_kernel_launcher(AllReduceFusionParams<T> const& params,
@@ -1575,6 +1591,12 @@ cudaError_t allreduce_fusion_op(AllReduceFusionParams<T> const& params, bool lau
       break;                                                                                     \
     case AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant:                            \
       DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormFP8BlockWiseQuant, NRanks); \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormPartialOutFP8BlockWiseQuant:                  \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormPartialOutFP8BlockWiseQuant, NRanks); \
+      break;                                                                                     \
+    case AllReduceFusionPattern::kARResidualRMSNormPartialOut:                  \
+      DISPATCH_ACC_TYPE(T, AllReduceFusionPattern::kARResidualRMSNormPartialOut, NRanks); \
       break;                                                                                     \
     case AllReduceFusionPattern::kARResidualRMSNormFP4Quant:                                     \
       if constexpr (!std::is_same_v<T, float> && CUDA_VERSION >= 12080) {                        \

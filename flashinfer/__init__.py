@@ -129,6 +129,7 @@ from .rope import (
     apply_rope_with_cos_sin_cache_inplace as apply_rope_with_cos_sin_cache_inplace,
 )
 from .sampling import chain_speculative_sampling as chain_speculative_sampling
+from .sampling import verify_chain_greedy as verify_chain_greedy
 from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
 from .sampling import sampling_from_logits as sampling_from_logits
 from .sampling import sampling_from_probs as sampling_from_probs

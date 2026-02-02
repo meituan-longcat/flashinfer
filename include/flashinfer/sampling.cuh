@@ -2053,6 +2053,248 @@ cudaError_t TopKMaskLogits(DType* logits, DType* masked_logits, IdType* top_k_ar
   });
 }
 
+template <typename IdType>
+__global__ void VerifyChainGreedyKernel(
+    IdType* predicts,                 // mutable
+    IdType* accept_index,             // mutable
+    IdType* accept_token_num,         // mutable
+    IdType* candidates,
+    int64_t* target_predict,
+    uint32_t batch_size,
+    uint32_t num_draft_tokens) {
+
+    int bx = threadIdx.x;
+    int batch_offset = bx * num_draft_tokens;
+    int num_accepted_draft_tokens = 0;
+    // First id in target predict is always correct
+    accept_index[batch_offset] = batch_offset;
+
+    // Handle draft tokens
+    for (int i = 1; i < num_draft_tokens; i++){
+        IdType target_id = static_cast<IdType>(target_predict[batch_offset + i - 1]);
+        IdType draft_id = candidates[batch_offset + i];
+        // draft_id accepted, we can continue
+        if (draft_id == target_id){
+            // set predict output
+            predicts[batch_offset + i - 1] = target_id;
+            accept_index[batch_offset + i] = batch_offset + i;
+            num_accepted_draft_tokens = i;
+        }else{
+            break;
+        }
+    }
+
+    accept_token_num[bx] = num_accepted_draft_tokens;
+    // last sampled id
+    predicts[batch_offset + num_accepted_draft_tokens] = static_cast<IdType>(target_predict[batch_offset + num_accepted_draft_tokens]);
+}
+
+inline cudaError_t VerifyChainGreedy(
+    int32_t* predicts,                 // mutable
+    int32_t* accept_index,             // mutable
+    int32_t* accept_token_num,         // mutable
+    int32_t* candidates,
+    int64_t* target_predict,
+    uint32_t batch_size,
+    uint32_t num_draft_tokens,
+    cudaStream_t stream = 0)
+{
+    dim3 grid(1);
+    uint32_t block_size = max(batch_size, 1);
+    dim3 block(block_size);
+    VerifyChainGreedyKernel<int32_t><<<grid, block, 0, stream>>>(
+      predicts,
+      accept_index,
+      accept_token_num,
+      candidates,
+      target_predict,
+      batch_size,
+      num_draft_tokens);
+    return cudaSuccess;
+}
+
+template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+    BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
+    typename DType, typename IdType>
+__global__ void ChainSpeculativeSamplingKernelTargetOnlySGL(
+    IdType* predicts,          // mutable
+    IdType* accept_index,      // mutable
+    IdType* accept_token_num,  // mutable
+    IdType* candidates,
+    DType* uniform_samples,
+    DType* uniform_samples_for_final_sampling,
+    DType* target_probs,
+    DType* draft_probs,
+    uint32_t batch_size,
+    uint32_t num_draft_tokens,
+    uint32_t d,  // vocab_size
+    DType threshold_single,
+    DType threshold_acc) {
+  const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+  extern __shared__ __align__(alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
+      uint8_t smem_sampling[];
+  auto& temp_storage =
+      reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(smem_sampling);
+
+  uint32_t num_accepted_tokens = 0;
+  uint32_t num_speculative_steps = num_draft_tokens - 1;
+  uint32_t cur_prob_offset = bx * num_draft_tokens * d;
+  // For final sampling
+  uint32_t pos = num_draft_tokens - 1;
+  uint32_t cur_index = bx * num_draft_tokens;
+  DType coin = uniform_samples[bx * num_draft_tokens];
+  // The first token is always accepted.
+  accept_index[cur_index] = cur_index;
+
+  for (uint32_t i = 1; i < num_draft_tokens; i++) {
+    // Get drafted next token.
+    IdType draft_id = candidates[bx * num_draft_tokens + i];
+    // Get target prob of next token.
+    DType target_prob = target_probs[cur_prob_offset + draft_id];
+
+    // If target_porb is bigger than threshold_single, accept this token directly.
+    // Otherwise, accept this token with prob target_prob / threshold_acc. coin
+    // is a uniform random number in [0, 1).
+    if (target_prob >= threshold_single || coin <= target_prob / threshold_acc) {
+      // accept the draft models output
+      predicts[bx * num_draft_tokens + i - 1] = draft_id;
+      // get next coin and next token's prob offset
+      coin = uniform_samples[bx * num_draft_tokens + i];
+      cur_prob_offset = (bx * num_draft_tokens + i) * d;
+      num_accepted_tokens++;
+      cur_index++;
+      accept_index[bx * num_draft_tokens + i] = cur_index;
+    } else {
+      // FIXME: draft_probs is not really leveraged here, set this rejected token's prob to target_prob
+      // for a zero value in q_min_p_vec
+      draft_probs[cur_prob_offset + draft_id] = target_probs[cur_prob_offset + draft_id];
+      // record rejected postion for final sampling
+      pos = i - 1;
+      break;
+    }
+  }
+  accept_token_num[bx] = num_accepted_tokens;
+
+  // Code below is copied from TreeSpeculativeSamplingTargetOnly
+  // we need a different coin for the final sampling
+  coin = uniform_samples_for_final_sampling[bx];
+
+  // sample from relu(target_probs - draft_probs)
+  DType sum_relu_q_minus_p(0);
+  vec_t<DType, VEC_SIZE> q_vec, p_vec;
+  DType relu_q_minus_p[VEC_SIZE];
+  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+    q_vec.fill(DType(0));
+    p_vec.fill(DType(0));
+    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+      q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      if (num_accepted_tokens != num_speculative_steps) {
+        // there is no draft_probs for the bonus token
+        p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      }
+    }
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));
+    }
+    sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
+                              .Sum<VEC_SIZE>(relu_q_minus_p);
+    __syncthreads();
+  }
+  if (tx == 0) {
+    temp_storage.block_aggregate.value = sum_relu_q_minus_p;
+  }
+  // init the first rejected token to (d - 1)
+  temp_storage.sampled_id = d - 1;
+  __syncthreads();
+  sum_relu_q_minus_p = temp_storage.block_aggregate.value;
+  DType u = coin * sum_relu_q_minus_p;
+
+  DType aggregate_relu_q_minus_p(0);
+  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+    q_vec.fill(DType(0));
+    p_vec.fill(DType(0));
+    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+      q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      if (num_accepted_tokens != num_speculative_steps) {
+        // there is no draft_probs for the bonus token
+        p_vec.load(draft_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      }
+    }
+
+    vec_t<DType, VEC_SIZE> relu_q_minus_p_vec;
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
+    }
+
+    DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+        i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
+    if (aggregate_relu_q_minus_p > u) {
+      break;
+    }
+  }
+  __syncthreads();
+
+  // set the first rejected token
+  predicts[bx * num_draft_tokens + pos] = temp_storage.sampled_id;
+}
+
+
+template <typename DType, typename IdType>
+cudaError_t ChainSpeculativeSamplingTargetOnly(
+    IdType* predicts,                   // mutable
+    IdType* accept_index,           // mutable
+    IdType* output_accepted_token_num,  // mutable
+    IdType* candidates,
+    DType* uniform_samples,
+    DType* uniform_samples_for_final_sampling,
+    DType* target_probs,
+    DType* draft_probs,
+    uint32_t batch_size,
+    uint32_t num_draft_tokens,
+    uint32_t d,
+    DType threshold_single = 1,
+    DType threshold_acc = 1,
+    bool deterministic = true,
+    cudaStream_t stream = 0) {
+  constexpr uint32_t BLOCK_THREADS = 1024;
+  const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
+
+  const uint32_t smem_size = sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>);
+  dim3 nblks(batch_size);
+  dim3 nthrs(BLOCK_THREADS);
+  float capped_threshold_acc = fmaxf(threshold_acc, 1e-9f);
+  void* args[] = {
+      &predicts,
+      &accept_index,
+      &output_accepted_token_num,
+      &candidates,
+      &uniform_samples,
+      &uniform_samples_for_final_sampling,
+      &target_probs,
+      &draft_probs,
+      &batch_size,
+      &num_draft_tokens,
+      &d,
+      &threshold_single,
+      &capped_threshold_acc};
+  DISPATCH_ALIGNED_VEC_SIZE(
+      vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
+        auto kernel = ChainSpeculativeSamplingKernelTargetOnlySGL<
+            BLOCK_THREADS,
+            SCAN_ALGO,
+            REDUCE_ALGO,
+            VEC_SIZE,
+            DETERMINISTIC,
+            DType,
+            IdType>;
+        FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+        FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+      })});
+  return cudaSuccess;
+}
+
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType>

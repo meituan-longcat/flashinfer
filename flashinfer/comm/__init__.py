@@ -54,6 +54,7 @@ from .trtllm_allgather import (
 from .trtllm_allgather import (
     trtllm_allgather_fusion as trtllm_allgather_fusion,
 )
+from .all_gather import *
 from .vllm_ar import all_reduce as vllm_all_reduce
 from .vllm_ar import dispose as vllm_dispose
 from .vllm_ar import gen_vllm_comm_module as gen_vllm_comm_module

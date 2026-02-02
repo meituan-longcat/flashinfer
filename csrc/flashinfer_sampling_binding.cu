@@ -57,11 +57,28 @@ void top_k_renorm_probs(TensorView probs, TensorView renorm_probs,
 void top_k_mask_logits(TensorView logits, TensorView mask_logits,
                        Optional<TensorView> maybe_top_k_arr, int64_t top_k_val);
 
+void verify_chain_greedy(
+    TensorView predicts,
+    TensorView accept_index,
+    TensorView accept_token_num,
+    TensorView candidates,
+    TensorView target_predict,
+    uint64_t batch_size,
+    uint64_t num_draft_tokens
+);
+
 void chain_speculative_sampling(TensorView draft_probs, TensorView draft_token_ids,
                                 TensorView target_probs, TensorView output_token_ids,
                                 TensorView output_accepted_token_num,
                                 TensorView output_emitted_draft_token_num, bool deterministic,
                                 uint64_t philox_seed, uint64_t philox_offset);
+
+void chain_speculative_sampling_target_only(
+    TensorView predicts, TensorView accept_index, TensorView accept_token_num,
+    TensorView candidates, TensorView uniform_samples, TensorView uniform_samples_for_final_sampling,
+    TensorView target_probs, TensorView draft_probs, double threshold_single, double threshold_acc,
+    bool deterministic
+);
 
 // Softmax
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(softmax, softmax);
@@ -84,4 +101,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_p_renorm_probs, top_p_renorm_probs);
 // Mask logits by top-k mask
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(top_k_mask_logits, top_k_mask_logits);
 // Speculative sampling from sequence of probabilities
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(verify_chain_greedy, verify_chain_greedy);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(chain_speculative_sampling, chain_speculative_sampling);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(chain_speculative_sampling_target_only, chain_speculative_sampling_target_only);

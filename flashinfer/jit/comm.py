@@ -68,6 +68,7 @@ def gen_trtllm_comm_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "trtllm_moe_allreduce_fusion.cu",
             jit_env.FLASHINFER_CSRC_DIR / "trtllm_reducescatter_fusion.cu",
             jit_env.FLASHINFER_CSRC_DIR / "trtllm_allgather_fusion.cu",
+            jit_env.FLASHINFER_CSRC_DIR / "all_gather.cu",
         ],
         extra_cuda_cflags=nvcc_flags,
     )

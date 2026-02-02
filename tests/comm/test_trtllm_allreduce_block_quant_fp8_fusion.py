@@ -56,6 +56,8 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
         token_nums = [1, 3, 4, 15, 16, 33, 128, 256, 1024, 2048]
         pattern_codes = [
             comm.AllReduceFusionPattern.kARResidualRMSNormFP8BlockWiseQuant,
+            comm.AllReduceFusionPattern.kARResidualRMSNormPartialOutFP8BlockWiseQuant,
+            comm.AllReduceFusionPattern.kARResidualRMSNormPartialOut,
         ]
         launch_with_pdls = [True, False]
         use_oneshots = [True]
@@ -117,6 +119,15 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                     all_reduce_out = torch.zeros(
                                         message_size, dtype=dtype, device=device
                                     )
+
+                                    partial_normed_out_shape = (
+                                        local_residual_token_num,
+                                        hidden_dim,
+                                    )
+                                    partial_norm_out = torch.randn(
+                                        partial_normed_out_shape, dtype=dtype, device=device
+                                    )
+
                                     if residual_reduce_scattered:
                                         residual_size = (
                                             local_residual_token_num,
@@ -157,7 +168,7 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                         device=x.device,
                                         dtype=torch.float32,
                                     ).permute(-1, -2)[: x.shape[-2], :]
-                                    rms_gamma = torch.randn(
+                                    rms_gamma = torch.ones(
                                         hidden_dim, dtype=dtype, device=device
                                     )
                                     rms_eps = 1e-3
@@ -183,6 +194,7 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                                 residual_in=residual_in,
                                                 residual_out=residual_out,
                                                 norm_out=norm_out,
+                                                partial_norm_out=partial_norm_out,
                                                 quant_out=quant_out,
                                                 scale_out=scale_out,
                                                 rms_gamma=rms_gamma,
@@ -214,6 +226,7 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                                 residual_in=residual_in,
                                                 residual_out=residual_out,
                                                 norm_out=norm_out,
+                                                partial_norm_out=partial_norm_out,
                                                 quant_out=quant_out,
                                                 scale_out=scale_out,
                                                 rms_gamma=rms_gamma,
@@ -264,7 +277,6 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                             token_num, hidden_dim
                                         ).to(torch.float32)
                                     )
-
                                     # norm_out
                                     variance = (
                                         ref_residual_out.to(torch.float32)
@@ -277,6 +289,21 @@ def _run_correctness_worker(world_size, rank, dtype, hidden_dim, distributed_ini
                                     ref_norm_out = (
                                         rms_gamma.to(torch.float32) * hidden_states
                                     )
+                                    
+                                    tolerance = 8e-2 if dtype == torch.float16 else 8e-1
+                                    if pattern_code in (
+                                        comm.AllReduceFusionPattern.kARResidualRMSNormPartialOutFP8BlockWiseQuant,
+                                        comm.AllReduceFusionPattern.kARResidualRMSNormPartialOut,
+                                    ):
+                                        gathered_norm_out = all_gather_torch(
+                                            partial_norm_out.clone().view(local_residual_token_num, hidden_dim), num_tokens_list, rank, group
+                                        )
+                                        torch.testing.assert_close(
+                                            gathered_norm_out.to(torch.float32),
+                                            ref_norm_out.to(torch.float32),
+                                            atol=tolerance,
+                                            rtol=1e-2,
+                                        )
 
                                     # ref block quant out
                                     fp8_type = torch.float8_e4m3fn

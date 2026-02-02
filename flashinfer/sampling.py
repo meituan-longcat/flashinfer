@@ -405,6 +405,99 @@ def get_sampling_module():
     # torch library for chain_speculative_sampling
 
     @register_custom_op(
+        "flashinfer::verify_chain_greedy",
+        mutates_args=(
+            "predicts",
+            "accept_index",
+            "accept_token_num",
+            "candidates",
+            "target_predict"
+        ),
+    )
+    def verify_chain_greedy(
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        target_predict: torch.Tensor,
+        batch_size: int,
+        num_draft_tokens: int
+    ) -> None:
+        module.verify_chain_greedy(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            target_predict,
+            batch_size,
+            num_draft_tokens
+        )
+    
+    @register_fake_op(
+        "flashinfer::verify_chain_greedy",
+    )
+    def _fake_verify_chain_greedy(
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        target_predict: torch.Tensor,
+        batch_size: int,
+        num_draft_tokens: int
+    ) -> None:
+        return 
+    
+    @register_custom_op(
+        "flashinfer::chain_speculative_sampling_target_only",
+        mutates_args=(
+            "output_accepted_token_num",
+            "output_emitted_draft_token_num",
+        ),
+    )
+    def chain_speculative_sampling_target_only(
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        uniform_samples: torch.Tensor,
+        uniform_samples_for_final_sampling: torch.Tensor,
+        target_probs: torch.Tensor,
+        draft_probs: torch.Tensor,
+        threshold_single: float,
+        threshold_acc: float,
+        deterministic: bool,
+    ) -> torch.Tensor:
+        module.chain_speculative_sampling_target_only(
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            uniform_samples,
+            uniform_samples_for_final_sampling,
+            target_probs,
+            draft_probs,
+            threshold_single,
+            threshold_acc,
+            deterministic,
+        )
+
+    @register_fake_op("flashinfer::chain_speculative_sampling_target_only")
+    def _fake_chain_speculative_sampling_target_only(
+        predicts: torch.Tensor,
+        accept_index: torch.Tensor,
+        accept_token_num: torch.Tensor,
+        candidates: torch.Tensor,
+        uniform_samples: torch.Tensor,
+        uniform_samples_for_final_sampling: torch.Tensor,
+        target_probs: torch.Tensor,
+        draft_probs: torch.Tensor,
+        threshold_single: float,
+        threshold_acc: float,
+        deterministic: bool,
+    ) -> torch.Tensor:
+        pass
+
+    @register_custom_op(
         "flashinfer::chain_speculative_sampling",
         mutates_args=(
             "output_accepted_token_num",
@@ -471,6 +564,8 @@ def get_sampling_module():
         top_k_renorm_probs=top_k_renorm_probs,
         top_k_mask_logits=top_k_mask_logits,
         chain_speculative_sampling=chain_speculative_sampling,
+        chain_speculative_sampling_target_only=chain_speculative_sampling_target_only,
+        verify_chain_greedy=verify_chain_greedy
     )
 
 
@@ -1350,6 +1445,51 @@ def top_k_mask_logits(
         logits, *_to_tensor_scalar_tuple(top_k)
     )
 
+def verify_chain_greedy(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    batch_size: int,
+    num_draft_tokens: int
+) -> None:
+    return get_sampling_module().verify_chain_greedy(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        target_predict,
+        batch_size,
+        num_draft_tokens
+    ) 
+
+def chain_speculative_sampling_target_only(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_token_num: torch.Tensor,
+    candidates: torch.Tensor,
+    uniform_samples: torch.Tensor,
+    uniform_samples_for_final_sampling: torch.Tensor,
+    target_probs: torch.Tensor,
+    draft_probs: torch.Tensor,
+    threshold_single: float,
+    threshold_acc: float,
+    deterministic: bool = True,
+) -> None: 
+    get_sampling_module().chain_speculative_sampling_target_only(
+        predicts,
+        accept_index,
+        accept_token_num,
+        candidates,
+        uniform_samples,
+        uniform_samples_for_final_sampling,
+        target_probs,
+        draft_probs,
+        threshold_single,
+        threshold_acc,
+        deterministic,
+    )
 
 def chain_speculative_sampling(
     draft_probs,

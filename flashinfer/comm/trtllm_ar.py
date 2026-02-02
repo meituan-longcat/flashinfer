@@ -78,6 +78,10 @@ class AllReduceFusionPattern:
     # All-reduce followed by residual add, RMS norm and FP8 Blockwise quantization
     # assume block size is 128
     kARResidualRMSNormFP8BlockWiseQuant = 6
+    # Write out partial normed out before apply quant
+    kARResidualRMSNormPartialOutFP8BlockWiseQuant = 7
+    # Write out partial normed out without apply quant
+    kARResidualRMSNormPartialOut = 8
 
 
 class QuantizationSFLayout:
@@ -223,6 +227,7 @@ def get_trtllm_comm_module():
             "residual_in",
             "residual_out",
             "norm_out",
+            "partial_norm_out"
             "quant_out",
             "scale_out",
             "rms_gamma",
@@ -248,6 +253,7 @@ def get_trtllm_comm_module():
         residual_in: Optional[torch.Tensor],
         residual_out: Optional[torch.Tensor],
         norm_out: Optional[torch.Tensor],
+        partial_norm_out: Optional[torch.Tensor],
         quant_out: Optional[torch.Tensor],
         scale_out: Optional[torch.Tensor],
         rms_gamma: Optional[torch.Tensor],
@@ -273,6 +279,7 @@ def get_trtllm_comm_module():
             residual_in,
             residual_out,
             norm_out,
+            partial_norm_out,
             quant_out,
             scale_out,
             rms_gamma,
@@ -631,6 +638,8 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     workspace_tensor = torch.tensor(
         workspace, dtype=torch.int64, device=torch.device("cuda")
     )
+    print(f"{workspace_tensor.shape=}")
+    print(f"{workspace_tensor=}")
 
     dist.barrier(group=group)  # must sync after create_workspace
 
@@ -828,6 +837,7 @@ def trtllm_allreduce_fusion(
     residual_in: Optional[torch.Tensor],
     residual_out: Optional[torch.Tensor],
     norm_out: Optional[torch.Tensor],
+    partial_norm_out: Optional[torch.Tensor],
     quant_out: Optional[torch.Tensor],
     scale_out: Optional[torch.Tensor],
     rms_gamma: Optional[torch.Tensor],
@@ -956,6 +966,7 @@ def trtllm_allreduce_fusion(
         residual_in=residual_in,
         residual_out=residual_out,
         norm_out=norm_out,
+        partial_norm_out=partial_norm_out,
         quant_out=quant_out,
         scale_out=scale_out,
         rms_gamma=rms_gamma,
