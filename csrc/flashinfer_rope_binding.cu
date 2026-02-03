@@ -16,6 +16,7 @@
 #include "tvm_ffi_utils.h"
 
 using tvm::ffi::Tensor;
+using tvm::ffi::Optional;
 
 void apply_rope(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope, TensorView indptr,
                 TensorView offsets, int64_t rotary_dim, bool interleave, double rope_scale,
@@ -39,6 +40,11 @@ void apply_rope_pos_ids_cos_sin_cache(TensorView q, TensorView k, TensorView q_r
                                       TensorView k_rope, TensorView cos_sin_cache,
                                       TensorView pos_ids, bool interleave);
 
+void apply_rope_pos_ids_cos_sin_cache_sgl(TensorView q, TensorView k, TensorView q_rope, TensorView k_rope,
+                                          TensorView cos_sin_cache, TensorView pos_ids, bool interleave,
+                                          Optional<TensorView> maybe_v, Optional<TensorView> maybe_k_buffer,
+                                          Optional<TensorView> maybe_v_buffer, Optional<TensorView> maybe_kv_cache_loc);
+
 void rope_quantize(TensorView q_rope_in, TensorView k_rope_in, TensorView q_nope_in,
                    TensorView k_nope_in, TensorView q_rope_out, TensorView k_rope_out,
                    TensorView q_nope_out, TensorView k_nope_out, TensorView cos_sin_cache,
@@ -50,4 +56,5 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_llama31_rope, apply_llama31_rope);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_rope_pos_ids, apply_rope_pos_ids);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_llama31_rope_pos_ids, apply_llama31_rope_pos_ids);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_rope_pos_ids_cos_sin_cache, apply_rope_pos_ids_cos_sin_cache);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(apply_rope_pos_ids_cos_sin_cache_sgl, apply_rope_pos_ids_cos_sin_cache_sgl);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(rope_quantize, rope_quantize);

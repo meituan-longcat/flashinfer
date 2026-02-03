@@ -15,12 +15,15 @@ limitations under the License.
 """
 
 import functools
+from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 import torch
 
 from .decode import BatchDecodeWithPagedKVCacheWrapper
 from .jit.cascade import gen_cascade_module
+from .jit.merge_state_v2 import gen_merge_state_v2_module
+from .jit import env as jit_env
 from .prefill import BatchPrefillWithPagedKVCacheWrapper, single_prefill_with_kv_cache
 from .utils import register_custom_op, register_fake_op
 
@@ -28,6 +31,19 @@ from .utils import register_custom_op, register_fake_op
 @functools.cache
 def get_cascade_module():
     return gen_cascade_module().build_and_load()
+
+
+@functools.cache
+def get_merge_state_v2_module():
+    # Prefer repo-root csrc/include when running from source checkout.
+    project_root = Path(__file__).resolve().parents[1].parent
+    csrc_dir = project_root / "csrc"
+    include_dir = project_root / "include"
+    if (csrc_dir / "merge_state_v2.cu").exists():
+        jit_env.FLASHINFER_CSRC_DIR = csrc_dir
+    if include_dir.exists():
+        jit_env.FLASHINFER_INCLUDE_DIR = include_dir
+    return gen_merge_state_v2_module().build_and_load()
 
 
 @register_custom_op("flashinfer::merge_state", mutates_args=())
@@ -202,6 +218,26 @@ def merge_states(v: torch.Tensor, s: torch.Tensor) -> Tuple[torch.Tensor, torch.
     get_cascade_module().merge_states(v, s, v_merged, s_merged)
     return v_merged, s_merged
 
+
+def merge_state_v2(
+    v_a: torch.Tensor,
+    s_a: torch.Tensor,
+    v_b: torch.Tensor,
+    s_b: torch.Tensor,
+    v_merged: Optional[torch.Tensor] = None,
+    s_merged: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Port of sgl_kernel.merge_state_v2: merge two attention states (v, s).
+    """
+    s_a = s_a.to(torch.float32)
+    s_b = s_b.to(torch.float32)
+    if v_merged is None:
+        v_merged = torch.empty_like(v_a)
+    if s_merged is None:
+        s_merged = torch.empty_like(s_a)
+    get_merge_state_v2_module().merge_state_v2(v_a, s_a, v_b, s_b, v_merged, s_merged)
+    return v_merged, s_merged
 
 @register_fake_op("flashinfer::merge_states")
 def _fake_merge_states(

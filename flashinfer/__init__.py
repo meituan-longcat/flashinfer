@@ -27,6 +27,15 @@ from .activation import silu_and_mul as silu_and_mul
 from .activation import (
     silu_and_mul_scaled_nvfp4_experts_quantize as silu_and_mul_scaled_nvfp4_experts_quantize,
 )
+from .fp8_blockwise_gemm import fp8_blockwise_scaled_mm as fp8_blockwise_scaled_mm
+from .fp8_scaled_mm import fp8_scaled_mm as fp8_scaled_mm
+from .int8_scaled_mm import int8_scaled_mm as int8_scaled_mm
+from .sgl_fp8_quantization import sgl_per_tensor_quant_fp8 as sgl_per_tensor_quant_fp8
+from .sgl_fp8_quantization import sgl_per_token_group_quant_int8 as sgl_per_token_group_quant_int8
+from .sgl_fp8_quantization import sgl_per_token_group_quant_fp8 as sgl_per_token_group_quant_fp8
+from .sgl_fp8_quantization import sgl_per_token_quant_fp8 as sgl_per_token_quant_fp8
+from .embedding_scaling import compute_n_gram_ids_v2 as compute_n_gram_ids_v2
+from .embedding_scaling import update_token_table as update_token_table
 from .attention import BatchAttention as BatchAttention
 from .attention import (
     BatchAttentionWithAttentionSinkWrapper as BatchAttentionWithAttentionSinkWrapper,
@@ -44,6 +53,7 @@ from .cascade import (
 from .cascade import merge_state as merge_state
 from .cascade import merge_state_in_place as merge_state_in_place
 from .cascade import merge_states as merge_states
+from .cascade import merge_state_v2 as merge_state_v2
 from .decode import (
     BatchDecodeMlaWithPagedKVCacheWrapper as BatchDecodeMlaWithPagedKVCacheWrapper,
 )
@@ -56,8 +66,11 @@ from .decode import (
 from .decode import (
     fast_decode_plan as fast_decode_plan,
 )
+from .device_plan import run_device_plan_prefill_graph as run_device_plan_prefill_graph
 from .decode import cudnn_batch_decode_with_kv_cache as cudnn_batch_decode_with_kv_cache
 from .decode import single_decode_with_kv_cache as single_decode_with_kv_cache
+from .scalar_type import ScalarType as ScalarType
+from .scalar_type import scalar_types as scalar_types
 from .fp4_quantization import (
     SfLayout,
     block_scale_interleave,
@@ -96,6 +109,27 @@ from .norm import gemma_fused_add_rmsnorm as gemma_fused_add_rmsnorm
 from .norm import gemma_rmsnorm as gemma_rmsnorm
 from .norm import rmsnorm as rmsnorm
 from .norm import rmsnorm_fused_parallel as rmsnorm_fused_parallel
+from .kvcacheio import transfer_kv_all_layer as transfer_kv_all_layer
+from .kvcacheio import transfer_kv_all_layer_direct_lf_pf as transfer_kv_all_layer_direct_lf_pf
+from .kvcacheio import transfer_kv_all_layer_lf_pf as transfer_kv_all_layer_lf_pf
+from .kvcacheio import transfer_kv_all_layer_lf_ph as transfer_kv_all_layer_lf_ph
+from .kvcacheio import transfer_kv_all_layer_mla as transfer_kv_all_layer_mla
+from .kvcacheio import transfer_kv_all_layer_mla_lf_pf as transfer_kv_all_layer_mla_lf_pf
+from .kvcacheio import transfer_kv_direct as transfer_kv_direct
+from .kvcacheio import transfer_kv_per_layer as transfer_kv_per_layer
+from .kvcacheio import transfer_kv_per_layer_direct_pf_lf as transfer_kv_per_layer_direct_pf_lf
+from .kvcacheio import transfer_kv_per_layer_mla as transfer_kv_per_layer_mla
+from .kvcacheio import transfer_kv_per_layer_mla_pf_lf as transfer_kv_per_layer_mla_pf_lf
+from .kvcacheio import transfer_kv_per_layer_pf_lf as transfer_kv_per_layer_pf_lf
+from .kvcacheio import transfer_kv_per_layer_ph_lf as transfer_kv_per_layer_ph_lf
+from .moe import moe_align_block_size as moe_align_block_size
+from .moe import topk_softmax as topk_softmax
+from .moe import moe_fused_gate as moe_fused_gate
+from .marlin import gptq_marlin_repack as gptq_marlin_repack
+from .speculative import ngram_matching as ngram_matching
+from .speculative import resolve_future_tensors as resolve_future_tensors
+from .dsv3_gemm import dsv3_router_gemm as dsv3_router_gemm
+from .dsv3_gemm import dsv3_fused_a_gemm as dsv3_fused_a_gemm
 from .page import append_paged_kv_cache as append_paged_kv_cache
 from .page import append_paged_mla_kv_cache as append_paged_mla_kv_cache
 from .page import get_batch_indices_positions as get_batch_indices_positions
@@ -128,6 +162,7 @@ from .rope import apply_rope_with_cos_sin_cache as apply_rope_with_cos_sin_cache
 from .rope import (
     apply_rope_with_cos_sin_cache_inplace as apply_rope_with_cos_sin_cache_inplace,
 )
+from .rope import FusedSetKVBufferArg as FusedSetKVBufferArg
 from .sampling import chain_speculative_sampling as chain_speculative_sampling
 from .sampling import verify_chain_greedy as verify_chain_greedy
 from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
@@ -147,6 +182,8 @@ from . import topk as topk
 from .topk import top_k as top_k
 from .topk import top_k_page_table_transform as top_k_page_table_transform
 from .topk import top_k_ragged_transform as top_k_ragged_transform
+from .fast_topk import fast_topk_transform_fused as fast_topk_transform_fused
+from .fast_topk import fast_topk_v2 as fast_topk_v2
 from .sparse import BlockSparseAttentionWrapper as BlockSparseAttentionWrapper
 from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,

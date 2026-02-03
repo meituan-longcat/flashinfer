@@ -15,12 +15,38 @@ limitations under the License.
 """
 
 import functools
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import torch
 
 from .jit.rope import gen_rope_module
 from .utils import register_custom_op, register_fake_op
+
+
+@dataclass
+class FusedSetKVBufferArg:
+    """
+    value : torch.Tensor
+        Value tensor, shape: ``(nnz, num_v_heads * head_size)``.
+    k_buffer : torch.Tensor
+        Buffer for keys, shape: ``(nnz, num_k_heads * head_size)``.
+    v_buffer : torch.Tensor
+        Buffer for values, shape: ``(nnz, num_v_heads * head_size)``.
+    k_scale : Optional[float]
+        Scale factor for keys. (not supported yet)
+    v_scale : Optional[float]
+        Scale factor for values. (not supported yet)
+    cache_loc : torch.Tensor
+        Cache location tensor, used for indexing kv cache.
+    """
+
+    value: torch.Tensor
+    k_buffer: torch.Tensor
+    v_buffer: torch.Tensor
+    k_scale: Optional[float] = None
+    v_scale: Optional[float] = None
+    cache_loc: Optional[torch.Tensor] = None
 
 
 @functools.cache
@@ -247,6 +273,54 @@ def _apply_rope_pos_ids_cos_sin_cache(
         pos_ids,
         interleave,
     )
+
+
+@register_custom_op(
+    "flashinfer::apply_rope_pos_ids_cos_sin_cache_sgl", mutates_args=("q_rope", "k_rope")
+)
+def _apply_rope_pos_ids_cos_sin_cache_sgl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    pos_ids: torch.Tensor,
+    interleave: bool,
+    v: Optional[torch.Tensor] = None,
+    k_buffer: Optional[torch.Tensor] = None,
+    v_buffer: Optional[torch.Tensor] = None,
+    kv_cache_loc: Optional[torch.Tensor] = None,
+) -> None:
+    get_rope_module().apply_rope_pos_ids_cos_sin_cache_sgl(
+        q,
+        k,
+        q_rope,
+        k_rope,
+        cos_sin_cache,
+        pos_ids,
+        interleave,
+        v,
+        k_buffer,
+        v_buffer,
+        kv_cache_loc,
+    )
+
+
+@register_fake_op("flashinfer::apply_rope_pos_ids_cos_sin_cache_sgl")
+def _fake_apply_rope_pos_ids_cos_sin_cache_sgl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_rope: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    pos_ids: torch.Tensor,
+    interleave: bool,
+    v: Optional[torch.Tensor] = None,
+    k_buffer: Optional[torch.Tensor] = None,
+    v_buffer: Optional[torch.Tensor] = None,
+    kv_cache_loc: Optional[torch.Tensor] = None,
+) -> None:
+    pass
 
 
 @register_fake_op("flashinfer::apply_rope_pos_ids_cos_sin_cache")
@@ -1102,6 +1176,9 @@ def apply_rope_with_cos_sin_cache_inplace(
     head_size: int,
     cos_sin_cache: torch.Tensor,
     is_neox: bool = True,
+    fused_set_kv_buffer_arg: Optional[FusedSetKVBufferArg] = None,
+    output_q_rope: Optional[torch.Tensor] = None,
+    output_k_rope: Optional[torch.Tensor] = None,
 ) -> None:
     r"""
     Apply rotary embedding to keys and queries with precomputed cos/sin values.
@@ -1135,15 +1212,55 @@ def apply_rope_with_cos_sin_cache_inplace(
     if cos_sin_cache.dtype != torch.float32:
         raise ValueError("cos_sin_cache should be float32")
 
-    # pass q_rope and k_rope as q and k to perform inplace operation
-    _apply_rope_pos_ids_cos_sin_cache(
-        q=query.view(query.shape[0], -1, head_size),
-        k=key.view(key.shape[0], -1, head_size),
-        q_rope=query.view(query.shape[0], -1, head_size),
-        k_rope=key.view(key.shape[0], -1, head_size),
+    if fused_set_kv_buffer_arg is not None:
+        a = fused_set_kv_buffer_arg
+        if a.k_scale is not None or a.v_scale is not None:
+            raise ValueError("k_scale/v_scale are not supported yet")
+        if a.cache_loc is None:
+            raise ValueError("fused_set_kv_buffer_arg.cache_loc is required")
+        if a.cache_loc.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"cache_loc must be int32 or int64, got {a.cache_loc.dtype}")
+
+    def _view_3d(x: torch.Tensor) -> torch.Tensor:
+        return x.view(x.shape[0], -1, head_size)
+
+    def _view_3d_value(x: torch.Tensor) -> torch.Tensor:
+        # v may have different head_dim (e.g. MLA)
+        return x.view(x.shape[0], -1, x.shape[-1])
+
+    q_rope = output_q_rope if output_q_rope is not None else query
+    k_rope = output_k_rope if output_k_rope is not None else key
+
+    # Match sgl_kernel behavior:
+    # - pos_ids are int64
+    # - interleave == (not is_neox)
+    pos_ids = positions.to(torch.int64)
+
+    if fused_set_kv_buffer_arg is None:
+        _apply_rope_pos_ids_cos_sin_cache_sgl(
+            q=_view_3d(query),
+            k=_view_3d(key),
+            q_rope=_view_3d(q_rope),
+            k_rope=_view_3d(k_rope),
+            cos_sin_cache=cos_sin_cache,
+            pos_ids=pos_ids,
+            interleave=(not is_neox),
+        )
+        return
+
+    a = fused_set_kv_buffer_arg
+    _apply_rope_pos_ids_cos_sin_cache_sgl(
+        q=_view_3d(query),
+        k=_view_3d(key),
+        q_rope=_view_3d(q_rope),
+        k_rope=_view_3d(k_rope),
         cos_sin_cache=cos_sin_cache,
-        pos_ids=positions,
+        pos_ids=pos_ids,
         interleave=(not is_neox),
+        v=_view_3d_value(a.value),
+        k_buffer=_view_3d(a.k_buffer),
+        v_buffer=_view_3d(a.v_buffer),
+        kv_cache_loc=a.cache_loc,
     )
 
 
