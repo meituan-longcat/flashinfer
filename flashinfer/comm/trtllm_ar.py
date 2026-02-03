@@ -638,8 +638,6 @@ def trtllm_create_ipc_workspace_for_all_reduce_fusion(
     workspace_tensor = torch.tensor(
         workspace, dtype=torch.int64, device=torch.device("cuda")
     )
-    print(f"{workspace_tensor.shape=}")
-    print(f"{workspace_tensor=}")
 
     dist.barrier(group=group)  # must sync after create_workspace
 

@@ -356,6 +356,149 @@ def test_rope_cos_sin_cache(
     torch.testing.assert_close(key_ref_out, key_flashinfer_out, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rope_cos_sin_cache_inplace_output_buffers(is_neox_style: bool, dtype: torch.dtype):
+    """Directly test apply_rope_with_cos_sin_cache_inplace output buffer behavior.
+
+    - When output_q_rope/output_k_rope are provided, the input query/key should remain unchanged.
+    - Outputs should match the PyTorch reference implementation.
+    """
+    device = "cuda:0"
+    head_size = 64
+    rotary_dim = 32
+    max_position_embeddings = 256
+    base = 8000
+
+    rope_ref = RotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=max_position_embeddings,
+        base=base,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+        device=device,
+    )
+
+    nnz = 257
+    num_q_heads = 4
+    num_kv_heads = 2
+
+    pos_ids_i64 = torch.randint(
+        0, max_position_embeddings, (nnz,), device=device, dtype=torch.int64
+    )
+    pos_ids_i32 = pos_ids_i64.to(torch.int32)
+
+    query = torch.randn(nnz, num_q_heads * head_size, dtype=dtype, device=device)
+    key = torch.randn(nnz, num_kv_heads * head_size, dtype=dtype, device=device)
+    query_in = query.clone()
+    key_in = key.clone()
+
+    out_query = torch.empty_like(query)
+    out_key = torch.empty_like(key)
+
+    flashinfer.apply_rope_with_cos_sin_cache_inplace(
+        positions=pos_ids_i32,  # exercise internal cast to int64
+        query=query,
+        key=key,
+        head_size=head_size,
+        cos_sin_cache=rope_ref.cos_sin_cache,
+        is_neox=is_neox_style,
+        output_q_rope=out_query,
+        output_k_rope=out_key,
+    )
+
+    # Inputs should not be mutated when explicit outputs are provided.
+    torch.testing.assert_close(query, query_in, rtol=0, atol=0)
+    torch.testing.assert_close(key, key_in, rtol=0, atol=0)
+
+    # Compare outputs against reference.
+    query_ref, key_ref = rope_ref.forward_native(pos_ids_i64, query_in, key_in)
+    torch.testing.assert_close(out_query, query_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_key, key_ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rope_cos_sin_cache_inplace_fused_set_kv_buffer_arg(is_neox_style: bool, dtype: torch.dtype):
+    """Test the SGL/vLLM-compatible fused KV-buffer saving path.
+
+    This path is exercised by passing fused_set_kv_buffer_arg, which should:
+    - Apply RoPE to query/key (inplace by default)
+    - Scatter the rotated keys and provided values into k_buffer/v_buffer at cache_loc
+    """
+    device = "cuda:0"
+    head_size = 64
+    rotary_dim = 32
+    max_position_embeddings = 256
+    base = 8000
+
+    rope_ref = RotaryEmbedding(
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        max_position_embeddings=max_position_embeddings,
+        base=base,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+        device=device,
+    )
+
+    nnz = 128
+    cache_nnz = 512
+    num_q_heads = 4
+    num_kv_heads = 2
+
+    # For fused KV-buffer saving, the C++ path requires pos_ids to be int64.
+    pos_ids = torch.randint(0, max_position_embeddings, (nnz,), device=device, dtype=torch.int64)
+
+    query = torch.randn(nnz, num_q_heads * head_size, dtype=dtype, device=device)
+    key = torch.randn(nnz, num_kv_heads * head_size, dtype=dtype, device=device)
+    value = torch.randn(nnz, num_kv_heads, head_size, dtype=dtype, device=device)
+
+    # Buffers are [cache_nnz, heads, head_size]
+    k_buffer = torch.empty(cache_nnz, num_kv_heads, head_size, dtype=dtype, device=device)
+    v_buffer = torch.empty(cache_nnz, num_kv_heads, head_size, dtype=dtype, device=device)
+    k_buffer.fill_(float("nan"))
+    v_buffer.fill_(float("nan"))
+
+    # IMPORTANT: cache_loc must be unique for a deterministic scatter check.
+    # If there are duplicate indices, the kernel will "last-write-wins" into the same
+    # cache slot, while advanced indexing k_buffer[cache_loc] returns repeated rows,
+    # which will not match key_rope_3d for earlier duplicates.
+    cache_loc = torch.randperm(cache_nnz, device=device)[:nnz].to(torch.int32)
+
+    fused_arg = flashinfer.FusedSetKVBufferArg(
+        value=value,
+        k_buffer=k_buffer,
+        v_buffer=v_buffer,
+        cache_loc=cache_loc,
+    )
+
+    # Keep originals for reference.
+    query_in = query.clone()
+    key_in = key.clone()
+
+    # Inplace RoPE + KV buffer saving.
+    flashinfer.apply_rope_with_cos_sin_cache_inplace(
+        positions=pos_ids,
+        query=query,
+        key=key,
+        head_size=head_size,
+        cos_sin_cache=rope_ref.cos_sin_cache,
+        is_neox=is_neox_style,
+        fused_set_kv_buffer_arg=fused_arg,
+    )
+
+    query_ref, key_ref = rope_ref.forward_native(pos_ids, query_in, key_in)
+    torch.testing.assert_close(query, query_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(key, key_ref, atol=1e-2, rtol=1e-2)
+
+    # Validate KV-buffer scatter semantics.
+    key_rope_3d = key_ref.view(nnz, num_kv_heads, head_size)
+    torch.testing.assert_close(k_buffer[cache_loc], key_rope_3d, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(v_buffer[cache_loc], value, atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize(
     "attention_type,num_qo_heads,num_kv_heads,rope_dim,no_rope_dim",
     [
